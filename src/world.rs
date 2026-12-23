@@ -4,9 +4,9 @@
 //! so decoding and storing them once per bot would be wasted memory.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard};
 
-use pumpkin_data::BlockStateId;
+use pumpkin_data::{BlockStateId, tag};
 use pumpkin_protocol::ser::{NetworkReadExt, ReadingError};
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::vector3::Vector3;
@@ -25,7 +25,7 @@ fn state_id(id: u16) -> u16 {
 }
 
 const SECTION_VOLUME: usize = 16 * 16 * 16;
-const AIR: u16 = 0;
+pub const AIR: u16 = 0;
 
 /// Indirect palettes are used up to these bit widths, anything above is a direct (global) palette.
 const BLOCK_MAX_INDIRECT_BITS: u8 = 8;
@@ -69,6 +69,8 @@ impl Section {
 struct Chunk {
     min_section_y: i32,
     sections: Vec<Section>,
+    /// How many bots the server has sent this chunk to and not unloaded it for yet.
+    holders: u32,
 }
 
 #[derive(Default)]
@@ -83,16 +85,19 @@ impl World {
         SHARED.clone()
     }
 
+    #[cfg(test)]
     pub fn is_loaded(&self, chunk_x: i32, chunk_z: i32) -> bool {
         self.chunks.read().unwrap().contains_key(&(chunk_x, chunk_z))
     }
 
     /// Reads a `LEVEL_CHUNK_WITH_LIGHT` packet body. Chunks another bot already loaded are skipped,
-    /// since block updates keep them current.
-    pub fn read_chunk(&self, bytebuf: &mut &[u8]) -> Result<(), ReadingError> {
+    /// since block updates keep them current. `new_holder` is whether this chunk is new to the
+    /// receiving bot, which then holds it until it calls [`Self::release_chunk`].
+    pub fn read_chunk(&self, bytebuf: &mut &[u8], new_holder: bool) -> Result<(), ReadingError> {
         let chunk_x = bytebuf.get_i32_be()?;
         let chunk_z = bytebuf.get_i32_be()?;
-        if self.is_loaded(chunk_x, chunk_z) {
+        if let Some(chunk) = self.chunks.write().unwrap().get_mut(&(chunk_x, chunk_z)) {
+            chunk.holders += u32::from(new_holder);
             return Ok(());
         }
 
@@ -120,14 +125,47 @@ impl World {
 
         // The overworld has 24 sections starting at y=-64, the nether and end 16 starting at y=0.
         let min_section_y = if sections.len() == 24 { -4 } else { 0 };
-        self.chunks.write().unwrap().insert(
-            (chunk_x, chunk_z),
-            Chunk {
+        // Another bot may have inserted it while we decoded.
+        self.chunks
+            .write()
+            .unwrap()
+            .entry((chunk_x, chunk_z))
+            .or_insert(Chunk {
                 min_section_y,
                 sections,
-            },
-        );
+                holders: 0,
+            })
+            .holders += u32::from(new_holder);
         Ok(())
+    }
+
+    /// The chunk coordinates a `LEVEL_CHUNK_WITH_LIGHT` packet body is for.
+    pub fn chunk_packet_pos(bytebuf: &[u8]) -> Result<(i32, i32), ReadingError> {
+        let mut bytebuf = bytebuf;
+        Ok((bytebuf.get_i32_be()?, bytebuf.get_i32_be()?))
+    }
+
+    /// A bot no longer has this chunk. Once no bot does, nothing keeps it current, so it is dropped.
+    pub fn release_chunk(&self, chunk_x: i32, chunk_z: i32) {
+        let mut chunks = self.chunks.write().unwrap();
+        if let Some(chunk) = chunks.get_mut(&(chunk_x, chunk_z)) {
+            chunk.holders = chunk.holders.saturating_sub(1);
+            if chunk.holders == 0 {
+                chunks.remove(&(chunk_x, chunk_z));
+            }
+        }
+    }
+
+    pub fn loaded_chunk_count(&self) -> usize {
+        self.chunks.read().unwrap().len()
+    }
+
+    /// Locks the world for reading so many blocks can be looked up cheaply, e.g. by pathfinding.
+    /// Don't call other `World` methods while holding it.
+    pub fn view(&self) -> WorldView<'_> {
+        WorldView {
+            chunks: self.chunks.read().unwrap(),
+        }
     }
 
     /// Reads a `BLOCK_UPDATE` packet body.
@@ -164,7 +202,7 @@ impl World {
         Ok(())
     }
 
-    fn set_block(&self, x: i32, y: i32, z: i32, state: u16) {
+    pub(crate) fn set_block(&self, x: i32, y: i32, z: i32, state: u16) {
         let mut chunks = self.chunks.write().unwrap();
         let Some(chunk) = chunks.get_mut(&(x >> 4, z >> 4)) else {
             return;
@@ -195,6 +233,58 @@ impl World {
             .map_or(AIR, |section| {
                 section.get((x & 15) as usize, (y & 15) as usize, (z & 15) as usize)
             })
+    }
+
+    /// Every natural tree trunk base within `radius` blocks horizontally of `center` and
+    /// `below..=above` blocks vertically: a log standing on something that isn't a log.
+    pub fn find_trunks(
+        &self,
+        center: (i32, i32, i32),
+        radius: i32,
+        below: i32,
+        above: i32,
+    ) -> Vec<(i32, i32, i32)> {
+        let chunks = self.chunks.read().unwrap();
+        let (min_y, max_y) = (center.1 - below, center.1 + above);
+        let mut trunks = Vec::new();
+        for cx in (center.0 - radius) >> 4..=(center.0 + radius) >> 4 {
+            for cz in (center.2 - radius) >> 4..=(center.2 + radius) >> 4 {
+                let Some(chunk) = chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                for (index, section) in chunk.sections.iter().enumerate() {
+                    let section_y = (chunk.min_section_y + index as i32) * 16;
+                    if section_y + 15 < min_y || section_y > max_y {
+                        continue;
+                    }
+                    let Section::Mixed(ids) = section else {
+                        continue;
+                    };
+                    for (i, &state) in ids.iter().enumerate() {
+                        if !is_log(state) {
+                            continue;
+                        }
+                        let (x, y, z) = (
+                            cx * 16 + (i & 15) as i32,
+                            section_y + (i >> 8) as i32,
+                            cz * 16 + ((i >> 4) & 15) as i32,
+                        );
+                        if y < min_y
+                            || y > max_y
+                            || (x - center.0).abs() > radius
+                            || (z - center.2).abs() > radius
+                        {
+                            continue;
+                        }
+                        let below = Self::block_in(&chunks, x, y - 1, z);
+                        if !is_log(below) && has_collision(below) {
+                            trunks.push((x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        trunks
     }
 
     pub fn is_liquid(&self, x: i32, y: i32, z: i32) -> bool {
@@ -238,6 +328,52 @@ impl World {
         }
         boxes
     }
+}
+
+/// The world locked for reading.
+pub struct WorldView<'a> {
+    chunks: RwLockReadGuard<'a, HashMap<(i32, i32), Chunk>>,
+}
+
+impl WorldView<'_> {
+    pub fn block(&self, x: i32, y: i32, z: i32) -> u16 {
+        World::block_in(&self.chunks, x, y, z)
+    }
+
+    pub fn is_chunk_loaded(&self, x: i32, z: i32) -> bool {
+        self.chunks.contains_key(&(x >> 4, z >> 4))
+    }
+}
+
+/// Indexed by block state id, so the many lookups a scan makes are cheap.
+fn state_table(tag: &tag::Tag) -> Vec<bool> {
+    let mut table = Vec::new();
+    for &block_id in tag.1 {
+        for state in pumpkin_data::Block::from_id(pumpkin_data::BlockId::new_or_air(block_id)).states {
+            let id = state.id.as_u16() as usize;
+            if table.len() <= id {
+                table.resize(id + 1, false);
+            }
+            table[id] = true;
+        }
+    }
+    table
+}
+
+static LOG_STATES: LazyLock<Vec<bool>> = LazyLock::new(|| state_table(&tag::Block::MINECRAFT_LOGS));
+static LEAF_STATES: LazyLock<Vec<bool>> =
+    LazyLock::new(|| state_table(&tag::Block::MINECRAFT_LEAVES));
+
+pub fn is_log(state: u16) -> bool {
+    LOG_STATES.get(state as usize).copied().unwrap_or(false)
+}
+
+pub fn is_leaves(state: u16) -> bool {
+    LEAF_STATES.get(state as usize).copied().unwrap_or(false)
+}
+
+pub fn has_collision(state: u16) -> bool {
+    state != AIR && !BlockStateId::new_or_air(state).to_state().collision_shapes.is_empty()
 }
 
 fn skip(bytebuf: &mut &[u8], len: usize) -> Result<(), ReadingError> {
@@ -459,6 +595,7 @@ pub fn flat_test_world() -> World {
                 Chunk {
                     min_section_y: -4,
                     sections,
+                    holders: 1,
                 },
             );
         }
@@ -530,7 +667,7 @@ mod tests {
         crate::client::speak_for_test(version);
         let world = World::default();
         world
-            .read_chunk(&mut &chunk_packet(biome_entries)[..])
+            .read_chunk(&mut &chunk_packet(biome_entries)[..], true)
             .unwrap();
         let dirt = pumpkin_data::Block::DIRT.default_state.id.as_u16();
         assert_eq!(world.block(48, -64, -32), dirt);

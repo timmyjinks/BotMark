@@ -9,7 +9,8 @@ use pumpkin_protocol::java::client::login::{
 };
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CChunkBatchEnd, CChunkData, CCombatDeath, CEntityStatus, CEntityVelocity, CKeepAlive, CLogin,
-    CMultiBlockUpdate, CPlayDisconnect, CPlayerPosition, CRespawn, CSetHealth,
+    CMultiBlockUpdate, CPlayDisconnect, CPlayerPosition, CPlayerSpawnPosition, CRespawn, CSetContainerContent,
+    CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CUnloadChunk,
 };
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
@@ -18,8 +19,9 @@ use pumpkin_protocol::java::server::handshake::SHandShake;
 use pumpkin_protocol::java::server::status::SStatusRequest;
 use pumpkin_protocol::java::server::login::{SEncryptionResponse, SLoginAcknowledged, SLoginStart};
 use pumpkin_protocol::java::server::play::{
-    FLAG_HORIZONTAL_COLLISION, FLAG_ON_GROUND, SChatMessage, SChunkBatch, SClientCommand, SConfirmTeleport, SKeepAlive, SPlayerLoaded,
-    SPlayerPosition, SPlayerPositionRotation, SPlayerRotation, SSetPlayerGround, SSwingArm,
+    FLAG_HORIZONTAL_COLLISION, FLAG_ON_GROUND, SChatMessage, SChunkBatch, SClientCommand, SConfirmTeleport, SKeepAlive, SPlayerAction, SPlayerLoaded,
+    SPlayerPosition, SPlayerPositionRotation, SPlayerRotation, SSetHeldItem, SSetPlayerGround, SSwingArm,
+    SUseItemOn, Status,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::NetworkWriteExt;
@@ -28,10 +30,12 @@ use pumpkin_protocol::{
     ClientPacket, CompressionLevel, CompressionThreshold, ConnectionState, PacketDecodeError,
     RawPacket, ServerPacket,
 };
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::version::JavaMinecraftVersion;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+use std::collections::HashSet;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -48,8 +52,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::Args;
+use crate::agent::{Action, Agent, Senses};
+use crate::inventory::Inventory;
 use crate::world::{self, World};
+use crate::{Args, Behavior};
 
 static VERSION: OnceLock<JavaMinecraftVersion> = OnceLock::new();
 
@@ -176,6 +182,14 @@ pub struct Client {
     target_pitch: AtomicCell<f32>,
     rotation_progress: AtomicCell<f32>,
     rotation_cooldown: AtomicU32,
+
+    /// Chunks the server has sent us and not unloaded, which we hold in the shared world.
+    held_chunks: std::sync::Mutex<HashSet<(i32, i32)>>,
+    pub inventory: std::sync::Mutex<Inventory>,
+    /// The colony brain, in colony mode.
+    agent: std::sync::Mutex<Option<Agent>>,
+    /// Block change sequence number for digging and placing.
+    sequence: AtomicI32,
 }
 
 impl Client {
@@ -241,6 +255,11 @@ impl Client {
             move_dir_x: AtomicCell::new(0.0),
             move_dir_z: AtomicCell::new(0.0),
             jump_cooldown: AtomicU32::new(0),
+
+            held_chunks: std::sync::Mutex::new(HashSet::new()),
+            inventory: std::sync::Mutex::new(Inventory::default()),
+            agent: std::sync::Mutex::new(None),
+            sequence: AtomicI32::new(0),
         }
     }
 
@@ -352,19 +371,23 @@ impl Client {
             }
         }
 
-        if args.enable_swing {
-            self.tick_swing().await;
+        if args.behavior == Behavior::Colony {
+            self.tick_colony().await;
+        } else {
+            if args.enable_swing {
+                self.tick_swing().await;
+            }
+
+            if args.enable_movement {
+                self.tick_movement_ai(args).await;
+            }
+
+            if args.enable_rotation {
+                self.tick_rotation().await;
+            }
         }
 
-        if args.enable_movement {
-            self.tick_movement_ai(args).await;
-        }
-
-        if args.enable_rotation {
-            self.tick_rotation().await;
-        }
-
-        if args.enable_physics {
+        if args.enable_physics || args.behavior == Behavior::Colony {
             self.tick_physics().await;
         }
 
@@ -435,6 +458,131 @@ impl Client {
                 self.jump_cooldown.fetch_sub(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Asks the colony brain what to do and does it.
+    async fn tick_colony(&self) {
+        let (x, y, z) = (
+            self.current_x.load(),
+            self.current_y.load(),
+            self.current_z.load(),
+        );
+        if !self.world.is_area_loaded(&world::player_box(x, y, z)) {
+            return;
+        }
+        let on_ground = self.on_ground.load(Ordering::Relaxed);
+        let in_water = self
+            .world
+            .is_liquid(x.floor() as i32, (y + 0.4).floor() as i32, z.floor() as i32);
+        let actions = {
+            let inventory = self.inventory.lock().unwrap().clone();
+            let mut agent = self.agent.lock().unwrap();
+            agent.get_or_insert_with(Agent::new).tick(&Senses {
+                world: &self.world,
+                pos: (x, y, z),
+                on_ground,
+                in_water,
+                horizontal_collision: self.horizontal_collision.load(Ordering::Relaxed),
+                inventory: &inventory,
+            })
+        };
+
+        let jump_cooldown = self.jump_cooldown.load(Ordering::Relaxed);
+        if jump_cooldown > 0 {
+            self.jump_cooldown.store(jump_cooldown - 1, Ordering::Relaxed);
+        }
+        for action in actions {
+            match action {
+                Action::Walk {
+                    dir_x,
+                    dir_z,
+                    speed,
+                } => {
+                    let accel = if on_ground { 0.08 } else { 0.02 } * speed;
+                    self.velocity_x.store(self.velocity_x.load() + dir_x * accel);
+                    self.velocity_z.store(self.velocity_z.load() + dir_z * accel);
+                }
+                Action::Jump => {
+                    if in_water && self.horizontal_collision.load(Ordering::Relaxed) {
+                        // Like vanilla, swimming into a ledge hops out of the water onto it.
+                        self.velocity_y.store(self.velocity_y.load().max(0.3));
+                    } else if in_water {
+                        // Holding jump in water swims up.
+                        self.velocity_y.store(self.velocity_y.load() + 0.04);
+                    } else if on_ground && self.jump_cooldown.load(Ordering::Relaxed) == 0 {
+                        self.velocity_y.store(0.42);
+                        self.on_ground.store(false, Ordering::Relaxed);
+                        self.jump_cooldown.store(5, Ordering::Relaxed);
+                    }
+                }
+                Action::Look { yaw, pitch } => self.turn_towards(yaw, pitch),
+                Action::StartDig { pos, face } => {
+                    self.send_block_action(Status::StartedDigging, pos, face)
+                        .await;
+                }
+                Action::FinishDig { pos, face } => {
+                    self.send_block_action(Status::FinishedDigging, pos, face)
+                        .await;
+                }
+                Action::Swing => self.send_packet(&SSwingArm { hand: VarInt(0) }).await,
+                Action::SelectSlot(slot) => {
+                    self.inventory.lock().unwrap().selected = slot;
+                    self.send_packet(&SSetHeldItem { slot: slot as i16 }).await;
+                }
+                Action::Place {
+                    against,
+                    face,
+                    cursor,
+                } => {
+                    let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.send_packet(&SUseItemOn {
+                        hand: VarInt(0),
+                        position: BlockPos::new(against.0, against.1, against.2),
+                        face: VarInt(i32::from(face)),
+                        cursor_pos: Vector3::new(cursor.0, cursor.1, cursor.2),
+                        inside_block: false,
+                        is_against_world_border: false,
+                        sequence: VarInt(sequence),
+                    })
+                    .await;
+                }
+                Action::Chat(message) => self.send_message(&message).await,
+            }
+        }
+    }
+
+    async fn send_block_action(&self, status: Status, pos: (i32, i32, i32), face: u8) {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send_packet(&SPlayerAction {
+            status: VarInt(status as i32),
+            position: BlockPos::new(pos.0, pos.1, pos.2),
+            face,
+            sequence: VarInt(sequence),
+        })
+        .await;
+    }
+
+    /// Turns the head towards `yaw` and `pitch` at a human speed.
+    fn turn_towards(&self, yaw: f32, pitch: f32) {
+        const MAX_YAW_STEP: f32 = 25.0;
+        const MAX_PITCH_STEP: f32 = 15.0;
+        // The server kicks for a non-finite rotation.
+        if !yaw.is_finite() || !pitch.is_finite() {
+            return;
+        }
+        let current_yaw = self.current_yaw.load();
+        let mut diff = (yaw - current_yaw) % 360.0;
+        if diff > 180.0 {
+            diff -= 360.0;
+        } else if diff < -180.0 {
+            diff += 360.0;
+        }
+        self.current_yaw
+            .store((current_yaw + diff.clamp(-MAX_YAW_STEP, MAX_YAW_STEP)) % 360.0);
+        let current_pitch = self.current_pitch.load();
+        let step = (pitch - current_pitch).clamp(-MAX_PITCH_STEP, MAX_PITCH_STEP);
+        self.current_pitch
+            .store((current_pitch + step).clamp(-90.0, 90.0));
     }
 
     async fn tick_rotation(&self) {
@@ -901,6 +1049,9 @@ impl Client {
                 self.is_walking.store(false, Ordering::Relaxed);
                 self.move_cooldown
                     .store(rand::random_range(20..60), Ordering::Relaxed);
+                if let Some(agent) = self.agent.lock().unwrap().as_mut() {
+                    agent.on_teleport();
+                }
 
                 self.send_packet(&SConfirmTeleport {
                     teleport_id: packet.teleport_id,
@@ -942,7 +1093,35 @@ impl Client {
                 self.send_packet(&SPlayerLoaded).await;
             }
             id if id == CChunkData::to_id(version()) => {
-                self.world.read_chunk(&mut bytebuf)?;
+                let pos = World::chunk_packet_pos(bytebuf)?;
+                let new_holder = self.held_chunks.lock().unwrap().insert(pos);
+                self.world.read_chunk(&mut bytebuf, new_holder)?;
+            }
+            id if id == CUnloadChunk::to_id(version()) => {
+                let chunk = CUnloadChunk::read(&mut bytebuf, &version())?;
+                if self.held_chunks.lock().unwrap().remove(&(chunk.x, chunk.z)) {
+                    self.world.release_chunk(chunk.x, chunk.z);
+                }
+            }
+            id if id == CSetContainerContent::to_id(version()) => {
+                self.read_inventory(&mut bytebuf, Inventory::read_content);
+            }
+            id if id == CSetContainerSlot::to_id(version()) => {
+                self.read_inventory(&mut bytebuf, Inventory::read_slot);
+            }
+            id if id == CSetPlayerInventory::to_id(version()) => {
+                self.read_inventory(&mut bytebuf, Inventory::read_player_slot);
+            }
+            id if id == CPlayerSpawnPosition::to_id(version()) => {
+                let spawn = CPlayerSpawnPosition::read(&mut bytebuf, &version())?;
+                if spawn.dimension_name.ends_with("overworld") {
+                    crate::colony::Colony::shared()
+                        .set_world_spawn(spawn.location.0.x, spawn.location.0.z);
+                }
+            }
+            id if id == CSetSelectedSlot::to_id(version()) => {
+                let slot = bytebuf.get_var_int()?.0;
+                self.inventory.lock().unwrap().selected = slot.clamp(0, 8) as usize;
             }
             id if id == CChunkBatchEnd::to_id(version()) => {
                 // The server keeps only a few batches in flight and sends nothing more until we
@@ -967,12 +1146,26 @@ impl Client {
         Ok(())
     }
 
+    /// Item stacks can carry components we fail to decode; that shouldn't cost the connection.
+    fn read_inventory(
+        &self,
+        bytebuf: &mut &[u8],
+        read: fn(&mut Inventory, &mut &[u8]) -> Result<(), ReadingError>,
+    ) {
+        if let Err(err) = read(&mut self.inventory.lock().unwrap(), bytebuf) {
+            log::debug!("Failed to read an inventory update: {err}");
+        }
+    }
+
     pub async fn respawn(&self) {
         if self
             .is_dead
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
+            if let Some(agent) = self.agent.lock().unwrap().as_mut() {
+                agent.abandon();
+            }
             self.is_loaded.store(false, Ordering::Relaxed);
             self.is_walking.store(false, Ordering::Relaxed);
             self.velocity_x.store(0.0);
@@ -990,6 +1183,13 @@ impl Client {
         self.close_interrupt.notify_waiters();
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        let held: Vec<_> = self.held_chunks.lock().unwrap().drain().collect();
+        for (x, z) in held {
+            self.world.release_chunk(x, z);
+        }
+        if let Some(agent) = self.agent.lock().unwrap().as_mut() {
+            agent.leave();
+        }
     }
 }
 

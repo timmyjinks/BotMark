@@ -1,15 +1,27 @@
 use std::{net::SocketAddr, sync::Arc, sync::atomic::Ordering, time::Duration};
 
 use bedrock::BedrockClient;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use client::Client;
 use pumpkin_util::version::JavaMinecraftVersion;
 use tokio::{net::TcpStream, time::timeout};
 
+mod agent;
 mod bedrock;
 mod block_remap;
 mod client;
+mod colony;
+mod inventory;
+mod pathfind;
 mod world;
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behavior {
+    /// Walk, look around and swing at random.
+    Random,
+    /// Work together: chop trees, carry the logs home and build a town of houses.
+    Colony,
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -49,11 +61,26 @@ pub struct Args {
     pub enable_jumping: bool,
     #[arg(long, default_value_t = true, default_missing_value = "true", num_args = 0..=1, action = clap::ArgAction::Set, alias = "enable_physics")]
     pub enable_physics: bool,
+
+    #[arg(long, value_enum, default_value_t = Behavior::Random, help = "What bots do once they join (Java only)")]
+    pub behavior: Behavior,
+    #[arg(
+        long,
+        default_value_t = 16,
+        alias = "spawn_protection",
+        help = "The server's spawn protection radius, which colony bots don't build or chop in. 0 if off or the bots are operators"
+    )]
+    pub spawn_protection: i32,
 }
 
 #[tokio::main]
 async fn main() {
-    simple_logger::init_with_level(log::Level::Info).unwrap();
+    // RUST_LOG=debug shows what each colony bot is up to.
+    simple_logger::SimpleLogger::new()
+        .with_level(log::LevelFilter::Info)
+        .env()
+        .init()
+        .unwrap();
     let args = Arc::new(Args::parse());
     let address = args.ip.parse::<SocketAddr>().unwrap();
     let bot_count = args.count;
@@ -66,8 +93,11 @@ async fn main() {
     let timeout_dur = Duration::from_millis(args.timeout);
     let timeout_delay = Duration::from_millis(args.delay);
 
-    let mut join_handles = Vec::with_capacity(bot_count as usize * 2);
+    let mut join_handles = Vec::with_capacity(bot_count as usize * 2 + 1);
     if args.bedrock {
+        if args.behavior == Behavior::Colony {
+            log::warn!("Colony behavior is only implemented for Java bots; Bedrock bots act at random");
+        }
         for i in 0..bot_count {
             tokio::time::sleep(timeout_delay).await;
             let username = format!("BOT_{i}");
@@ -145,6 +175,24 @@ async fn main() {
         }
         client::set_version(java_version);
         log::info!("Server is on Minecraft {java_version} (protocol {protocol})");
+
+        if args.behavior == Behavior::Colony {
+            if !args.enable_physics {
+                log::warn!("Colony bots need physics to walk; ignoring --enable_physics false");
+            }
+            colony::Colony::shared().set_spawn_protection(args.spawn_protection);
+            join_handles.push(tokio::spawn(async {
+                let colony = colony::Colony::shared();
+                let world = world::World::shared();
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                let mut second = 0u64;
+                loop {
+                    interval.tick().await;
+                    colony.plan(&world, second.is_multiple_of(5), second.is_multiple_of(10));
+                    second += 1;
+                }
+            }));
+        }
 
         for i in 0..bot_count {
             tokio::time::sleep(timeout_delay).await;

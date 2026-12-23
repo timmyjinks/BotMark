@@ -72,4 +72,7 @@ Here's a detailed breakdown of all available command-line arguments:
   - Example: `--enable_jumping true`
 - **`--enable_physics <false/true>` (Optional, Default: `true`):**
   - Enable physics simulation (gravity, friction, inertia, server knockback).
-  - Example: `--enable_physics true`
+  - Example: `--enable_physics true`- **`--behavior <random/colony>` (Optional, Default: `random`):**
+  - What bots do once they join. `random` walks, looks around and swings at random, as set by the flags above.
+  - `colony` makes the bots work together on a town, like a life simulation: they find trees, chop them down in survival (taking as long as a player would), pick up the logs and build log houses around where the first bot spawned. Houses are laid out on level ground, nearest the town square first, and the town grows as long as there is wood. The random movement, rotation and swing flags are ignored, physics is always on, and a summary of the colony is logged every 10 seconds. Java only; works best with bots in survival mode.
+  - Example: `./botmark --ip 127.0.0.1:25565 --count 25 --behavior colony --enable_spam_message false`
