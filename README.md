@@ -1,7 +1,7 @@
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-![Current version)](https://img.shields.io/badge/current_version-26.3-blue)
+![Current version)](https://img.shields.io/badge/current_version-26.3%20%7C%2026.4.1-blue)
 
 A tool to stress test Minecraft servers by simulating numerous bot connections, helping identify performance bottlenecks and stability issues.
 ![Screenshot_20250223_154536](https://github.com/user-attachments/assets/b1379060-e375-44dc-95a3-91f1f2fb52dd)
@@ -11,6 +11,7 @@ A tool to stress test Minecraft servers by simulating numerous bot connections, 
 ### How to Run
 
 1.  **Disable Online Mode & Encryption:** Ensure that `online-mode=false` in your server's `server.properties` file. This is crucial for Botmark to connect as it simulates offline-mode clients. **(Warning: only do this in a test environment)**.
+    Java bots detect the server's version with a status ping and support 26.3, 26.4 and 26.4.1. Encryption only works up to 26.3, since 26.4 replaced the RSA handshake with a key exchange BotMark doesn't implement.
 2.  **Run Botmark:** Use the following command in your terminal, adjusting the arguments as needed:
 
     ```bash

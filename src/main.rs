@@ -3,10 +3,13 @@ use std::{net::SocketAddr, sync::Arc, sync::atomic::Ordering, time::Duration};
 use bedrock::BedrockClient;
 use clap::Parser;
 use client::Client;
+use pumpkin_util::version::JavaMinecraftVersion;
 use tokio::{net::TcpStream, time::timeout};
 
 mod bedrock;
+mod block_remap;
 mod client;
+mod world;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -116,6 +119,33 @@ async fn main() {
             log::info!("{}/{} Bedrock Bots Joined", i + 1, bot_count);
         }
     } else {
+        let protocol = match timeout(timeout_dur, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => client::query_version(stream, address).await,
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("timed out after {}ms", args.timeout)),
+        };
+        let protocol = match protocol {
+            Ok(protocol) => protocol,
+            Err(e) => {
+                log::error!("Failed to query the server version at {address}: {e}");
+                return;
+            }
+        };
+        let java_version = JavaMinecraftVersion::from_protocol(protocol as u32);
+        if !client::SUPPORTED_VERSIONS.contains(&java_version) {
+            let supported: Vec<String> = client::SUPPORTED_VERSIONS
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            log::error!(
+                "The server speaks protocol {protocol}, which BotMark doesn't support. Supported: {}",
+                supported.join(", ")
+            );
+            return;
+        }
+        client::set_version(java_version);
+        log::info!("Server is on Minecraft {java_version} (protocol {protocol})");
+
         for i in 0..bot_count {
             tokio::time::sleep(timeout_delay).await;
             let stream_result = timeout(timeout_dur, TcpStream::connect(address)).await;

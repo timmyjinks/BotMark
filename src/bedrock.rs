@@ -708,6 +708,7 @@ impl BedrockClient {
                     target_actor_runtime_id: VarULong(runtime_id),
                     data: 0.0,
                     swing_source: None,
+                    hand: 0,
                 };
                 if PacketWrite::write(&swing, &mut payload).is_ok() {
                     let _ = self.send_game_packet(44, &payload, true).await;

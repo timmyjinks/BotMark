@@ -8,16 +8,17 @@ use pumpkin_protocol::java::client::login::{
     CEncryptionRequest, CLoginDisconnect, CLoginSuccess, CSetCompression,
 };
 use pumpkin_protocol::java::client::play::{
-    CCombatDeath, CEntityStatus, CEntityVelocity, CKeepAlive, CLogin, CPlayDisconnect,
-    CPlayerPosition, CRespawn, CSetHealth,
+    CBlockUpdate, CChunkBatchEnd, CChunkData, CCombatDeath, CEntityStatus, CEntityVelocity, CKeepAlive, CLogin,
+    CMultiBlockUpdate, CPlayDisconnect, CPlayerPosition, CRespawn, CSetHealth,
 };
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
 use pumpkin_protocol::java::server::config::{SAcknowledgeFinishConfig, SConfigPong, SKnownPacks};
 use pumpkin_protocol::java::server::handshake::SHandShake;
+use pumpkin_protocol::java::server::status::SStatusRequest;
 use pumpkin_protocol::java::server::login::{SEncryptionResponse, SLoginAcknowledged, SLoginStart};
 use pumpkin_protocol::java::server::play::{
-    FLAG_ON_GROUND, SChatMessage, SClientCommand, SConfirmTeleport, SKeepAlive, SPlayerLoaded,
+    FLAG_HORIZONTAL_COLLISION, FLAG_ON_GROUND, SChatMessage, SChunkBatch, SClientCommand, SConfirmTeleport, SKeepAlive, SPlayerLoaded,
     SPlayerPosition, SPlayerPositionRotation, SPlayerRotation, SSetPlayerGround, SSwingArm,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
@@ -34,7 +35,7 @@ use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{BufReader, BufWriter};
 use tokio::sync::Notify;
@@ -48,8 +49,73 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::Args;
+use crate::world::{self, World};
 
-pub const VERSION: JavaMinecraftVersion = JavaMinecraftVersion::V_26_3;
+static VERSION: OnceLock<JavaMinecraftVersion> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test speak another version. Each `#[tokio::test]` runs on its own thread.
+    static TEST_VERSION: std::cell::Cell<Option<JavaMinecraftVersion>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The Java version all bots speak, detected from the server before they join.
+/// Defaults to the version `pumpkin-data`'s packet and block ids come from.
+pub fn version() -> JavaMinecraftVersion {
+    #[cfg(test)]
+    if let Some(version) = TEST_VERSION.with(std::cell::Cell::get) {
+        return version;
+    }
+    VERSION
+        .get()
+        .copied()
+        .unwrap_or(JavaMinecraftVersion::V_26_4_1)
+}
+
+/// Makes this test thread speak `version`.
+#[cfg(test)]
+pub fn speak_for_test(version: JavaMinecraftVersion) {
+    TEST_VERSION.with(|current| current.set(Some(version)));
+}
+
+pub fn set_version(version: JavaMinecraftVersion) {
+    let _ = VERSION.set(version);
+}
+
+/// The Java versions BotMark has been tested against.
+pub const SUPPORTED_VERSIONS: &[JavaMinecraftVersion] = &[
+    JavaMinecraftVersion::V_26_3,
+    JavaMinecraftVersion::V_26_4,
+    JavaMinecraftVersion::V_26_4_1,
+];
+
+/// Asks the server which protocol it speaks with a status ping.
+pub async fn query_version(stream: TcpStream, address: SocketAddr) -> Result<i32, String> {
+    let client = Client::with_world(stream, Arc::new(World::default()));
+    client
+        .send_packet(&SHandShake {
+            protocol_version: VarInt(version().protocol_version()),
+            server_address: address.ip().to_string().into_boxed_str(),
+            server_port: address.port(),
+            next_state: pumpkin_protocol::ConnectionState::Status,
+        })
+        .await;
+    client.send_packet(&SStatusRequest).await;
+    let packet = client
+        .get_packet()
+        .await
+        .ok_or("the server closed the connection")?;
+    let json = (&packet.payload[..])
+        .get_str()
+        .map_err(|e| format!("invalid status response: {e}"))?;
+    let status: serde_json::Value =
+        serde_json::from_str(&json).map_err(|e| format!("invalid status JSON: {e}"))?;
+    status["version"]["protocol"]
+        .as_i64()
+        .map(|protocol| protocol as i32)
+        .ok_or_else(|| "status response has no protocol version".to_string())
+}
 
 /// Everything which makes a Connection with our Server is a `Client`.
 pub struct Client {
@@ -62,6 +128,7 @@ pub struct Client {
     /// The packet decoder for incoming packets.
     pub network_reader: Arc<Mutex<TCPNetworkDecoder<BufReader<OwnedReadHalf>>>>,
     close_interrupt: Arc<Notify>,
+    pending_compression: AtomicCell<Option<(CompressionThreshold, CompressionLevel)>>,
 
     entity_id: AtomicI32,
 
@@ -75,8 +142,9 @@ pub struct Client {
     current_x: AtomicCell<f64>,
     current_y: AtomicCell<f64>,
     current_z: AtomicCell<f64>,
-    ground_y: AtomicCell<f64>,
     on_ground: AtomicBool,
+    horizontal_collision: AtomicBool,
+    world: Arc<World>,
 
     velocity_x: AtomicCell<f64>,
     velocity_y: AtomicCell<f64>,
@@ -112,6 +180,10 @@ pub struct Client {
 
 impl Client {
     pub fn new(stream: TcpStream) -> Self {
+        Self::with_world(stream, World::shared())
+    }
+
+    pub fn with_world(stream: TcpStream, world: Arc<World>) -> Self {
         let (connection_reader, connection_writer) = stream.into_split();
         Self {
             connection_state: AtomicCell::new(ConnectionState::HandShake),
@@ -126,6 +198,7 @@ impl Client {
             is_loaded: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
             close_interrupt: Arc::new(Notify::new()),
+            pending_compression: AtomicCell::new(None),
 
             message_spam_cooldown: AtomicU32::new(1),
             message_count: AtomicU32::new(0),
@@ -145,8 +218,9 @@ impl Client {
             current_x: AtomicCell::new(0.0),
             current_y: AtomicCell::new(0.0),
             current_z: AtomicCell::new(0.0),
-            ground_y: AtomicCell::new(0.0),
             on_ground: AtomicBool::new(true),
+            horizontal_collision: AtomicBool::new(false),
+            world,
 
             velocity_x: AtomicCell::new(0.0),
             velocity_y: AtomicCell::new(0.0),
@@ -196,10 +270,11 @@ impl Client {
 
     /// Enables AES-128 CFB8 encryption for the connection using the shared secret.
     pub async fn set_encryption(&self, key: &[u8; 16]) {
-        if let Err(err) = self.network_reader.lock().await.set_encryption(key) {
+        // Before 26.4 the shared secret is both the key and the IV.
+        if let Err(err) = self.network_reader.lock().await.set_encryption(key, key) {
             log::error!("Failed to set decoder encryption: {err}");
         }
-        if let Err(err) = self.network_writer.lock().await.set_encryption(key) {
+        if let Err(err) = self.network_writer.lock().await.set_encryption(key, key) {
             log::error!("Failed to set encoder encryption: {err}");
         }
     }
@@ -411,51 +486,74 @@ impl Client {
     }
 
     async fn tick_physics(&self) {
-        let mut vx = self.velocity_x.load();
-        let mut vy = self.velocity_y.load();
-        let mut vz = self.velocity_z.load();
-
         let cur_x = self.current_x.load();
         let cur_y = self.current_y.load();
         let cur_z = self.current_z.load();
-        let ground_y = self.ground_y.load();
+
+        // Like the vanilla client, stand still until the chunks around us have arrived.
+        if !self
+            .world
+            .is_area_loaded(&world::player_box(cur_x, cur_y, cur_z))
+        {
+            return;
+        }
+
+        let mut vx = self.velocity_x.load();
+        let mut vy = self.velocity_y.load();
+        let mut vz = self.velocity_z.load();
         let on_ground = self.on_ground.load(Ordering::Relaxed);
 
-        // 1. Gravity and vertical drag
-        if !on_ground {
-            vy = (vy - 0.08) * 0.98;
-        } else if vy < 0.0 {
-            vy = 0.0;
-        }
-
-        // 2. Horizontal friction & air resistance
-        let friction = if on_ground { 0.6 * 0.91 } else { 0.91 };
-        vx *= friction;
-        vz *= friction;
-
-        if vx.abs() < 1e-4 {
+        if vx.abs() < 0.003 {
             vx = 0.0;
         }
-        if vz.abs() < 1e-4 {
+        if vy.abs() < 0.003 {
+            vy = 0.0;
+        }
+        if vz.abs() < 0.003 {
             vz = 0.0;
         }
-        if vy.abs() < 1e-4 && on_ground {
+
+        // 1. Move against the blocks around us
+        let motion = Vector3::new(vx, vy, vz);
+        let applied = world::move_player(
+            &self.world,
+            Vector3::new(cur_x, cur_y, cur_z),
+            motion,
+            on_ground,
+        );
+        let new_on_ground = vy < 0.0 && applied.y > vy;
+        self.horizontal_collision
+            .store(applied.x != vx || applied.z != vz, Ordering::Relaxed);
+        if applied.x != vx {
+            vx = 0.0;
+        }
+        if applied.y != vy {
             vy = 0.0;
         }
+        if applied.z != vz {
+            vz = 0.0;
+        }
 
-        // 3. Integrate position
-        let new_x = cur_x + vx;
-        let mut new_y = cur_y + vy;
-        let new_z = cur_z + vz;
+        let new_x = cur_x + applied.x;
+        let new_y = cur_y + applied.y;
+        let new_z = cur_z + applied.z;
 
-        // 4. Ground collision
-        let new_on_ground = if new_y <= ground_y {
-            new_y = ground_y;
-            vy = 0.0;
-            true
+        // 2. Gravity and drag, or swimming up when in water or lava
+        let (feet_x, feet_y, feet_z) = (
+            new_x.floor() as i32,
+            (new_y + 0.4).floor() as i32,
+            new_z.floor() as i32,
+        );
+        if self.world.is_liquid(feet_x, feet_y, feet_z) {
+            vy = vy * 0.8 + 0.02;
+            vx *= 0.8;
+            vz *= 0.8;
         } else {
-            false
-        };
+            vy = (vy - 0.08) * 0.98;
+            let friction = if new_on_ground { 0.6 * 0.91 } else { 0.91 };
+            vx *= friction;
+            vz *= friction;
+        }
 
         self.velocity_x.store(vx);
         self.velocity_y.store(vy);
@@ -492,7 +590,14 @@ impl Client {
         let ground_changed = cur_on_ground != last_on_ground;
         let ticks_since_sync = self.ticks_since_last_sync.fetch_add(1, Ordering::Relaxed);
 
-        let collision = if cur_on_ground { FLAG_ON_GROUND } else { 0 };
+        let horizontal_collision = self.horizontal_collision.load(Ordering::Relaxed);
+        // Before 26.4 rotation and ground packets carry a plain on-ground bool.
+        let flag_horizontal_collision =
+            horizontal_collision && version() >= JavaMinecraftVersion::V_26_4;
+        let mut collision = if cur_on_ground { FLAG_ON_GROUND } else { 0 };
+        if horizontal_collision {
+            collision |= FLAG_HORIZONTAL_COLLISION;
+        }
 
         if pos_changed && rot_changed {
             self.send_packet(&SPlayerPositionRotation {
@@ -515,12 +620,14 @@ impl Client {
                 yaw: cur_yaw,
                 pitch: cur_pitch,
                 ground: cur_on_ground,
+                horizontal_collision: flag_horizontal_collision,
             })
             .await;
             self.ticks_since_last_sync.store(0, Ordering::Relaxed);
         } else if ground_changed || ticks_since_sync >= 20 {
             self.send_packet(&SSetPlayerGround {
                 on_ground: cur_on_ground,
+                horizontal_collision: flag_horizontal_collision,
             })
             .await;
             self.ticks_since_last_sync.store(0, Ordering::Relaxed);
@@ -573,8 +680,8 @@ impl Client {
         write: impl Write,
     ) -> Result<(), WritingError> {
         let mut write = write;
-        write.write_var_int(&VarInt(P::to_id(VERSION)))?;
-        packet.write_packet_data(write, &VERSION)
+        write.write_var_int(&VarInt(P::to_id(version())))?;
+        packet.write_packet_data(write, &version())
     }
 
     /// Sends a clientbound packet to the connected client.
@@ -606,7 +713,7 @@ impl Client {
 
     pub async fn join_server(&self, address: SocketAddr, name: String) {
         self.send_packet(&SHandShake {
-            protocol_version: VarInt(VERSION.protocol_version()),
+            protocol_version: VarInt(version().protocol_version()),
             server_address: address.ip().to_string().into_boxed_str(),
             server_port: address.port(),
             next_state: pumpkin_protocol::ConnectionState::Login,
@@ -627,7 +734,14 @@ impl Client {
             ConnectionState::Login => self.handle_login_packet(packet).await?,
             ConnectionState::Transfer => log::debug!("Got packet in transfer state"),
             ConnectionState::Config => self.handle_config_packet(packet).await?,
-            ConnectionState::Play => self.handle_play_packet(packet).await?,
+            ConnectionState::Play => {
+                // 26.4 inserted `add_entity_motion` at play id 2, shifting every later
+                // clientbound play id up by one. pumpkin-data only knows the 26.4.1 ids.
+                if version() < JavaMinecraftVersion::V_26_4 && packet.id >= 2 {
+                    packet.id += 1;
+                }
+                self.handle_play_packet(packet).await?;
+            }
         };
         Ok(())
     }
@@ -635,9 +749,16 @@ impl Client {
     async fn handle_login_packet(&self, packet: &mut RawPacket) -> Result<(), ReadingError> {
         let mut bytebuf = &packet.payload[..];
         match packet.id {
-            id if id == CEncryptionRequest::to_id(VERSION) => {
+            id if id == CEncryptionRequest::to_id(version()) => {
                 log::trace!("Handling Encryption Request");
-                let packet = CEncryptionRequest::read(&mut bytebuf, &VERSION)?;
+                if version() >= JavaMinecraftVersion::V_26_4 {
+                    log::error!(
+                        "The server requested encryption, which BotMark only supports up to 26.3. Set `encryption = false` in pumpkin.toml"
+                    );
+                    self.close().await;
+                    return Ok(());
+                }
+                let packet = CEncryptionRequest::read(&mut bytebuf, &version())?;
                 let shared_secret: [u8; 16] = rand::random();
 
                 let public_key =
@@ -660,7 +781,7 @@ impl Client {
                     (enc_secret, enc_token)
                 };
 
-                self.send_packet(&SEncryptionResponse {
+                self.send_packet(&SEncryptionResponse::Rsa {
                     shared_secret: encrypted_shared_secret.into_boxed_slice(),
                     verify_token: encrypted_verify_token.into_boxed_slice(),
                 })
@@ -669,25 +790,28 @@ impl Client {
                 self.set_encryption(&shared_secret).await;
                 log::trace!("Encryption enabled successfully");
             }
-            id if id == CSetCompression::to_id(VERSION) => {
+            id if id == CSetCompression::to_id(version()) => {
                 log::trace!("Set Compression");
-                let packet = CSetCompression::read(&mut bytebuf, &VERSION)?;
-                self.set_compression(Some((packet.threshold.0 as usize, 6)))
-                    .await
+                let packet = CSetCompression::read(&mut bytebuf, &version())?;
+                let compression = (packet.threshold.0 as usize, 6);
+                if version() >= JavaMinecraftVersion::V_26_4 {
+                    // From 26.4 compression starts once we acknowledge the login.
+                    self.pending_compression.store(Some(compression));
+                } else {
+                    self.set_compression(Some(compression)).await;
+                }
             }
-            id if id == CLoginDisconnect::to_id(VERSION) => {
+            id if id == CLoginDisconnect::to_id(version()) => {
                 log::error!("Kicking in Login State");
                 self.close().await;
             }
-            id if id == CLoginSuccess::to_id(VERSION) => {
+            id if id == CLoginSuccess::to_id(version()) => {
                 log::trace!("Login -> Config");
                 self.send_packet(&SLoginAcknowledged).await;
+                if let Some(compression) = self.pending_compression.take() {
+                    self.set_compression(Some(compression)).await;
+                }
                 self.connection_state.store(ConnectionState::Config);
-                log::trace!("Sending Known packs");
-                self.send_packet(&SKnownPacks {
-                    known_packs: Vec::new(),
-                })
-                .await;
             }
             _ => {}
         }
@@ -697,22 +821,22 @@ impl Client {
     async fn handle_config_packet(&self, packet: &mut RawPacket) -> Result<(), ReadingError> {
         let mut bytebuf = &packet.payload[..];
         match packet.id {
-            id if id == CConfigDisconnect::to_id(VERSION) => {
+            id if id == CConfigDisconnect::to_id(version()) => {
                 log::error!("Kicking in Config State");
                 self.close().await;
             }
-            id if id == CKnownPacks::to_id(VERSION) => {
+            id if id == CKnownPacks::to_id(version()) => {
                 log::trace!("Received CKnownPacks, sending SKnownPacks");
                 self.send_packet(&SKnownPacks {
                     known_packs: Vec::new(),
                 })
                 .await;
             }
-            id if id == CConfigPing::to_id(VERSION) => {
-                let ping = CConfigPing::read(&mut bytebuf, &VERSION)?;
+            id if id == CConfigPing::to_id(version()) => {
+                let ping = CConfigPing::read(&mut bytebuf, &version())?;
                 self.send_packet(&SConfigPong { id: ping.id }).await;
             }
-            id if id == CFinishConfig::to_id(VERSION) => {
+            id if id == CFinishConfig::to_id(version()) => {
                 log::trace!("Config -> Play");
                 self.send_packet(&SAcknowledgeFinishConfig).await;
                 self.connection_state.store(ConnectionState::Play);
@@ -725,14 +849,14 @@ impl Client {
     async fn handle_play_packet(&self, packet: &mut RawPacket) -> Result<(), ReadingError> {
         let mut bytebuf = &packet.payload[..];
         match packet.id {
-            id if id == CKeepAlive::to_id(VERSION) => {
-                let packet = CKeepAlive::read(&mut bytebuf, &VERSION)?;
+            id if id == CKeepAlive::to_id(version()) => {
+                let packet = CKeepAlive::read(&mut bytebuf, &version())?;
                 self.send_packet(&SKeepAlive {
                     keep_alive_id: packet.keep_alive_id,
                 })
                 .await;
             }
-            id if id == CEntityVelocity::to_id(VERSION) => {
+            id if id == CEntityVelocity::to_id(version()) => {
                 let entity_id = bytebuf.get_var_int()?;
                 if entity_id.0 == self.entity_id.load(Ordering::Relaxed) {
                     let velocity = LpVector3d::read(&mut bytebuf)?.0;
@@ -744,8 +868,8 @@ impl Client {
                     }
                 }
             }
-            id if id == CPlayerPosition::to_id(VERSION) => {
-                let packet = CPlayerPosition::read(&mut bytebuf, &VERSION)?;
+            id if id == CPlayerPosition::to_id(version()) => {
+                let packet = CPlayerPosition::read(&mut bytebuf, &version())?;
                 self.current_yaw.store(packet.yaw);
                 self.current_pitch.store(packet.pitch);
                 self.target_yaw.store(packet.yaw);
@@ -759,7 +883,6 @@ impl Client {
                 self.current_x.store(x);
                 self.current_y.store(y);
                 self.current_z.store(z);
-                self.ground_y.store(y);
 
                 self.velocity_x.store(packet.delta.x);
                 self.velocity_y.store(packet.delta.y);
@@ -789,13 +912,13 @@ impl Client {
                 self.is_loaded.store(true, Ordering::Relaxed);
                 self.is_dead.store(false, Ordering::Relaxed);
             }
-            id if id == CCombatDeath::to_id(VERSION) => {
+            id if id == CCombatDeath::to_id(version()) => {
                 let player_id = bytebuf.get_var_int()?;
                 if player_id.0 == self.entity_id.load(Ordering::Relaxed) {
                     self.respawn().await;
                 }
             }
-            id if id == CSetHealth::to_id(VERSION) => {
+            id if id == CSetHealth::to_id(version()) => {
                 let health = bytebuf.get_f32()?;
                 if health <= 0.0 {
                     self.respawn().await;
@@ -803,22 +926,39 @@ impl Client {
                     self.is_dead.store(false, Ordering::Relaxed);
                 }
             }
-            id if id == CEntityStatus::to_id(VERSION) => {
+            id if id == CEntityStatus::to_id(version()) => {
                 let entity_id = bytebuf.get_i32_be()?;
                 let entity_status = bytebuf.get_i8()?;
                 if entity_id == self.entity_id.load(Ordering::Relaxed) && entity_status == 3 {
                     self.respawn().await;
                 }
             }
-            id if id == CRespawn::to_id(VERSION) => {
+            id if id == CRespawn::to_id(version()) => {
                 self.send_packet(&SPlayerLoaded).await;
             }
-            id if id == CLogin::to_id(VERSION) => {
+            id if id == CLogin::to_id(version()) => {
                 let entity_id = bytebuf.get_i32_be()?;
                 self.entity_id.store(entity_id, Ordering::Relaxed);
                 self.send_packet(&SPlayerLoaded).await;
             }
-            id if id == CPlayDisconnect::to_id(VERSION) => {
+            id if id == CChunkData::to_id(version()) => {
+                self.world.read_chunk(&mut bytebuf)?;
+            }
+            id if id == CChunkBatchEnd::to_id(version()) => {
+                // The server keeps only a few batches in flight and sends nothing more until we
+                // acknowledge them, like the vanilla client does. 64 is the most it accepts.
+                self.send_packet(&SChunkBatch {
+                    chunks_per_tick: 64.0,
+                })
+                .await;
+            }
+            id if id == CBlockUpdate::to_id(version()) => {
+                self.world.read_block_update(&mut bytebuf)?;
+            }
+            id if id == CMultiBlockUpdate::to_id(version()) => {
+                self.world.read_section_update(&mut bytebuf)?;
+            }
+            id if id == CPlayDisconnect::to_id(version()) => {
                 log::error!("Kicking in Play State");
                 self.close().await;
             }
@@ -858,6 +998,40 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[test]
+    fn test_lp_vector_3d_round_trip() {
+        for velocity in [
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.25, -0.0784, 0.5),
+            Vector3::new(10.0, 2.0, -7.5),
+        ] {
+            let mut buf = Vec::new();
+            LpVector3d(velocity).write(&mut buf).unwrap();
+            let mut bytebuf = &buf[..];
+            // A zero vector is a single byte, which older pumpkin-protocol revisions misread.
+            let decoded = LpVector3d::read(&mut bytebuf).unwrap().0;
+            assert!(bytebuf.is_empty());
+            assert!((decoded.x - velocity.x).abs() < 1e-3 * velocity.x.abs().max(1.0));
+            assert!((decoded.y - velocity.y).abs() < 1e-3 * velocity.y.abs().max(1.0));
+            assert!((decoded.z - velocity.z).abs() < 1e-3 * velocity.z.abs().max(1.0));
+        }
+    }
+
+    /// RSA encryption only exists before 26.4, so the encryption tests speak 26.3.
+    fn speak_v26_3() {
+        speak_for_test(JavaMinecraftVersion::V_26_3);
+    }
+
+    /// Writes a clientbound play packet with the id the current version uses on the wire.
+    fn write_play_packet<P: ClientPacket>(packet: &P, mut write: impl Write) {
+        let mut id = P::to_id(version());
+        if version() < JavaMinecraftVersion::V_26_4 && id >= 3 {
+            id -= 1;
+        }
+        write.write_var_int(&VarInt(id)).unwrap();
+        packet.write_packet_data(write, &version()).unwrap();
+    }
+
     async fn create_test_client() -> Client {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -865,14 +1039,13 @@ mod tests {
         let (server_stream, _) = listener.accept().await.unwrap();
         let _ = server_stream;
         let client_stream = connect_handle.await.unwrap();
-        Client::new(client_stream)
+        Client::with_world(client_stream, Arc::new(world::flat_test_world()))
     }
 
     #[tokio::test]
     async fn test_gravity_and_ground_collision() {
         let client = create_test_client().await;
-        client.current_y.store(10.0);
-        client.ground_y.store(0.0);
+        client.current_y.store(74.0);
         client.on_ground.store(false, Ordering::Relaxed);
 
         // Tick physics multiple times in the air
@@ -881,7 +1054,7 @@ mod tests {
         }
 
         // The bot should have fallen down and velocity.y should be negative
-        assert!(client.current_y.load() < 10.0);
+        assert!(client.current_y.load() < 74.0);
         assert!(client.velocity_y.load() < 0.0);
 
         // Tick until it lands
@@ -889,16 +1062,15 @@ mod tests {
             client.tick_physics().await;
         }
 
-        assert_eq!(client.current_y.load(), 0.0);
-        assert_eq!(client.velocity_y.load(), 0.0);
+        assert_eq!(client.current_y.load(), 64.0);
+        assert!(client.velocity_y.load() < 0.0); // gravity keeps pressing it into the ground
         assert!(client.on_ground.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
     async fn test_jump_physics() {
         let client = create_test_client().await;
-        client.current_y.store(0.0);
-        client.ground_y.store(0.0);
+        client.current_y.store(64.0);
         client.on_ground.store(true, Ordering::Relaxed);
 
         // Apply jump impulse
@@ -906,7 +1078,7 @@ mod tests {
         client.on_ground.store(false, Ordering::Relaxed);
 
         client.tick_physics().await;
-        assert!(client.current_y.load() > 0.0);
+        assert!(client.current_y.load() > 64.0);
         assert!(!client.on_ground.load(Ordering::Relaxed));
 
         // Tick until landing back on ground
@@ -914,16 +1086,16 @@ mod tests {
             client.tick_physics().await;
         }
 
-        assert_eq!(client.current_y.load(), 0.0);
+        assert_eq!(client.current_y.load(), 64.0);
         assert!(client.on_ground.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
     async fn test_horizontal_friction_decay() {
         let client = create_test_client().await;
-        client.current_y.store(0.0);
-        client.ground_y.store(0.0);
+        client.current_y.store(64.0);
         client.on_ground.store(true, Ordering::Relaxed);
+        client.velocity_y.store(-0.0784);
 
         client.velocity_x.store(1.0);
         client.tick_physics().await;
@@ -935,6 +1107,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_encryption_handshake_and_encrypted_stream() {
+        speak_v26_3();
         use rsa::RsaPrivateKey;
         use rsa::pkcs8::EncodePublicKey;
 
@@ -965,7 +1138,7 @@ mod tests {
 
         // 1. Server sends CEncryptionRequest
         let verify_token = [1u8, 2, 3, 4];
-        let enc_req = CEncryptionRequest::new("", &server_public_key_der, &verify_token, false);
+        let enc_req = CEncryptionRequest::new(0, "", &server_public_key_der, &verify_token, false);
         let mut enc_req_buf = Vec::new();
         Client::write_packet(&enc_req, &mut enc_req_buf).unwrap();
         server_encoder
@@ -981,16 +1154,23 @@ mod tests {
 
         // 3. Server receives SEncryptionResponse (unencrypted)
         let raw_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_resp.id, SEncryptionResponse::to_id(VERSION));
+        assert_eq!(raw_resp.id, SEncryptionResponse::to_id(version()));
         let mut resp_payload = &raw_resp.payload[..];
-        let resp = SEncryptionResponse::read(&mut resp_payload, &VERSION).unwrap();
+        let resp = SEncryptionResponse::read(&mut resp_payload, &version()).unwrap();
+        let SEncryptionResponse::Rsa {
+            shared_secret: encrypted_shared_secret,
+            verify_token: encrypted_verify_token,
+        } = resp
+        else {
+            panic!("expected an RSA encryption response");
+        };
 
         // 4. Server decrypts shared secret and verify token
         let decrypted_secret = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &resp.shared_secret)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_shared_secret)
             .unwrap();
         let decrypted_token = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &resp.verify_token)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_verify_token)
             .unwrap();
 
         assert_eq!(decrypted_token.as_slice(), &verify_token);
@@ -999,8 +1179,8 @@ mod tests {
         let shared_secret: [u8; 16] = decrypted_secret.try_into().unwrap();
 
         // 5. Server enables encryption
-        server_decoder.set_encryption(&shared_secret).unwrap();
-        server_encoder.set_encryption(&shared_secret).unwrap();
+        server_decoder.set_encryption(&shared_secret, &shared_secret).unwrap();
+        server_encoder.set_encryption(&shared_secret, &shared_secret).unwrap();
 
         assert!(client_process_handle.await.unwrap());
 
@@ -1009,7 +1189,7 @@ mod tests {
             keep_alive_id: 123456,
         };
         let mut ka_buf = Vec::new();
-        Client::write_packet(&keep_alive, &mut ka_buf).unwrap();
+        write_play_packet(&keep_alive, &mut ka_buf);
         server_encoder.write_packet(ka_buf.into()).await.unwrap();
         server_encoder.flush().await.unwrap();
 
@@ -1021,9 +1201,9 @@ mod tests {
 
         // 8. Server reads encrypted SKeepAlive from client
         let raw_ka_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_ka_resp.id, SKeepAlive::to_id(VERSION));
+        assert_eq!(raw_ka_resp.id, SKeepAlive::to_id(version()));
         let mut ka_resp_payload = &raw_ka_resp.payload[..];
-        let ka_resp = SKeepAlive::read(&mut ka_resp_payload, &VERSION).unwrap();
+        let ka_resp = SKeepAlive::read(&mut ka_resp_payload, &version()).unwrap();
         assert_eq!(ka_resp.keep_alive_id, 123456);
 
         assert!(client_process_handle.await.unwrap());
@@ -1031,6 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_chat_message_with_encryption_and_compression() {
+        speak_v26_3();
         use pumpkin_protocol::java::client::play::CSystemChatMessage;
         use pumpkin_util::text::TextComponent;
         use rsa::RsaPrivateKey;
@@ -1081,7 +1262,7 @@ mod tests {
 
         // 2. Server sends CEncryptionRequest
         let verify_token = [1u8, 2, 3, 4];
-        let enc_req = CEncryptionRequest::new("", &server_public_key_der, &verify_token, false);
+        let enc_req = CEncryptionRequest::new(0, "", &server_public_key_der, &verify_token, false);
         let mut enc_req_buf = Vec::new();
         Client::write_packet(&enc_req, &mut enc_req_buf).unwrap();
         server_encoder
@@ -1094,16 +1275,23 @@ mod tests {
         let handle = tokio::spawn(async move { client_clone.process_packets().await });
 
         let raw_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_resp.id, SEncryptionResponse::to_id(VERSION));
+        assert_eq!(raw_resp.id, SEncryptionResponse::to_id(version()));
         let mut resp_payload = &raw_resp.payload[..];
-        let resp = SEncryptionResponse::read(&mut resp_payload, &VERSION).unwrap();
+        let resp = SEncryptionResponse::read(&mut resp_payload, &version()).unwrap();
+        let SEncryptionResponse::Rsa {
+            shared_secret: encrypted_shared_secret,
+            verify_token: _,
+        } = resp
+        else {
+            panic!("expected an RSA encryption response");
+        };
 
         let decrypted_secret = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &resp.shared_secret)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_shared_secret)
             .unwrap();
         let shared_secret: [u8; 16] = decrypted_secret.try_into().unwrap();
-        server_decoder.set_encryption(&shared_secret).unwrap();
-        server_encoder.set_encryption(&shared_secret).unwrap();
+        server_decoder.set_encryption(&shared_secret, &shared_secret).unwrap();
+        server_encoder.set_encryption(&shared_secret, &shared_secret).unwrap();
         assert!(handle.await.unwrap());
 
         // 3. Move to play state
@@ -1114,16 +1302,16 @@ mod tests {
 
         // 5. Server reads SChatMessage
         let raw_chat = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_chat.id, SChatMessage::to_id(VERSION));
+        assert_eq!(raw_chat.id, SChatMessage::to_id(version()));
         let mut chat_payload = &raw_chat.payload[..];
-        let chat = SChatMessage::read(&mut chat_payload, &VERSION).unwrap();
+        let chat = SChatMessage::read(&mut chat_payload, &version()).unwrap();
         assert_eq!(chat.message, "Hello from bot!");
 
         // 6. Server broadcasts CSystemChatMessage (< 256 bytes uncompressed)
         let text_comp = TextComponent::text("<BOT_0> Hello from bot!");
         let sys_chat = CSystemChatMessage::new(&text_comp, false);
         let mut chat_buf = Vec::new();
-        Client::write_packet(&sys_chat, &mut chat_buf).unwrap();
+        write_play_packet(&sys_chat, &mut chat_buf);
         server_encoder.write_packet(chat_buf.into()).await.unwrap();
         server_encoder.flush().await.unwrap();
 
@@ -1137,7 +1325,7 @@ mod tests {
             keep_alive_id: 999999,
         };
         let mut ka_buf = Vec::new();
-        Client::write_packet(&keep_alive, &mut ka_buf).unwrap();
+        write_play_packet(&keep_alive, &mut ka_buf);
         server_encoder.write_packet(ka_buf.into()).await.unwrap();
         server_encoder.flush().await.unwrap();
 
@@ -1146,9 +1334,9 @@ mod tests {
         let handle = tokio::spawn(async move { client_clone.process_packets().await });
 
         let raw_ka_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_ka_resp.id, SKeepAlive::to_id(VERSION));
+        assert_eq!(raw_ka_resp.id, SKeepAlive::to_id(version()));
         let mut ka_resp_payload = &raw_ka_resp.payload[..];
-        let ka_resp = SKeepAlive::read(&mut ka_resp_payload, &VERSION).unwrap();
+        let ka_resp = SKeepAlive::read(&mut ka_resp_payload, &version()).unwrap();
         assert_eq!(ka_resp.keep_alive_id, 999999);
         assert!(handle.await.unwrap());
     }
@@ -1207,9 +1395,9 @@ mod tests {
         let handle2 = tokio::spawn(async move { client_clone.process_packets().await });
 
         let raw_ka_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_ka_resp.id, SKeepAlive::to_id(VERSION));
+        assert_eq!(raw_ka_resp.id, SKeepAlive::to_id(version()));
         let mut ka_resp_payload = &raw_ka_resp.payload[..];
-        let ka_resp = SKeepAlive::read(&mut ka_resp_payload, &VERSION).unwrap();
+        let ka_resp = SKeepAlive::read(&mut ka_resp_payload, &version()).unwrap();
         assert_eq!(ka_resp.keep_alive_id, 111222);
         assert!(handle2.await.unwrap());
     }
@@ -1250,14 +1438,53 @@ mod tests {
 
         // Server receives SClientCommand with action_id 0 (respawn)
         let raw_cmd = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_cmd.id, SClientCommand::to_id(VERSION));
+        assert_eq!(raw_cmd.id, SClientCommand::to_id(version()));
         let mut payload = &raw_cmd.payload[..];
-        let client_cmd = SClientCommand::read(&mut payload, &VERSION).unwrap();
+        let client_cmd = SClientCommand::read(&mut payload, &version()).unwrap();
         assert_eq!(client_cmd.action_id.0, 0);
 
         assert!(handle.await.unwrap());
         assert!(client.is_dead.load(Ordering::Relaxed));
         assert!(!client.is_loaded.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_chunk_batches_are_acknowledged() {
+        for version in [JavaMinecraftVersion::V_26_3, JavaMinecraftVersion::V_26_4_1] {
+            speak_for_test(version);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let connect_handle = tokio::spawn(async move {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                let client = Arc::new(Client::new(stream));
+                client.connection_state.store(ConnectionState::Play);
+                client
+            });
+
+            let (server_stream, _) = listener.accept().await.unwrap();
+            let client = connect_handle.await.unwrap();
+
+            let (server_reader, server_writer) = server_stream.into_split();
+            let mut server_decoder = TCPNetworkDecoder::new(BufReader::new(server_reader));
+            let mut server_encoder = TCPNetworkEncoder::new(BufWriter::new(server_writer));
+
+            let mut buf = Vec::new();
+            write_play_packet(
+                &CChunkBatchEnd {
+                    batch_size: VarInt(9),
+                },
+                &mut buf,
+            );
+            server_encoder.write_packet(buf.into()).await.unwrap();
+            server_encoder.flush().await.unwrap();
+
+            assert!(client.process_packets().await);
+            let raw_ack = server_decoder.get_raw_packet().await.unwrap();
+            assert_eq!(raw_ack.id, SChunkBatch::to_id(version), "{version}");
+            let ack = SChunkBatch::read(&mut &raw_ack.payload[..], &version).unwrap();
+            assert!(ack.chunks_per_tick > 0.0);
+        }
     }
 
     #[tokio::test]
@@ -1294,9 +1521,9 @@ mod tests {
         let handle = tokio::spawn(async move { client_clone.process_packets().await });
 
         let raw_cmd = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_cmd.id, SClientCommand::to_id(VERSION));
+        assert_eq!(raw_cmd.id, SClientCommand::to_id(version()));
         let mut payload = &raw_cmd.payload[..];
-        let client_cmd = SClientCommand::read(&mut payload, &VERSION).unwrap();
+        let client_cmd = SClientCommand::read(&mut payload, &version()).unwrap();
         assert_eq!(client_cmd.action_id.0, 0);
 
         assert!(handle.await.unwrap());
@@ -1338,9 +1565,9 @@ mod tests {
         let handle = tokio::spawn(async move { client_clone.process_packets().await });
 
         let raw_cmd = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_cmd.id, SClientCommand::to_id(VERSION));
+        assert_eq!(raw_cmd.id, SClientCommand::to_id(version()));
         let mut payload = &raw_cmd.payload[..];
-        let client_cmd = SClientCommand::read(&mut payload, &VERSION).unwrap();
+        let client_cmd = SClientCommand::read(&mut payload, &version()).unwrap();
         assert_eq!(client_cmd.action_id.0, 0);
 
         assert!(handle.await.unwrap());
@@ -1383,7 +1610,7 @@ mod tests {
 
         // Server receives SClientCommand(0)
         let raw_cmd = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_cmd.id, SClientCommand::to_id(VERSION));
+        assert_eq!(raw_cmd.id, SClientCommand::to_id(version()));
         assert!(handle1.await.unwrap());
         assert!(client.is_dead.load(Ordering::Relaxed));
 
@@ -1410,7 +1637,7 @@ mod tests {
 
         // Server receives SPlayerLoaded
         let raw_loaded = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_loaded.id, SPlayerLoaded::to_id(VERSION));
+        assert_eq!(raw_loaded.id, SPlayerLoaded::to_id(version()));
         assert!(handle2.await.unwrap());
 
         // 3. Server sends CPlayerPosition (teleport)
@@ -1432,9 +1659,9 @@ mod tests {
 
         // Server receives SConfirmTeleport
         let raw_confirm = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_confirm.id, SConfirmTeleport::to_id(VERSION));
+        assert_eq!(raw_confirm.id, SConfirmTeleport::to_id(version()));
         let mut confirm_payload = &raw_confirm.payload[..];
-        let confirm = SConfirmTeleport::read(&mut confirm_payload, &VERSION).unwrap();
+        let confirm = SConfirmTeleport::read(&mut confirm_payload, &version()).unwrap();
         assert_eq!(confirm.teleport_id.0, 55);
         assert!(handle3.await.unwrap());
 
@@ -1448,6 +1675,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_join_handshake_flow_with_encryption() {
+        speak_v26_3();
         use pumpkin_data::dimension::Dimension;
         use pumpkin_protocol::java::client::play::PlayerSpawnData;
         use rsa::RsaPrivateKey;
@@ -1492,19 +1720,19 @@ mod tests {
         let raw_handshake = server_decoder.get_raw_packet().await.unwrap();
         assert_eq!(raw_handshake.id, 0); // SHandShake id is 0
         let mut hs_payload = &raw_handshake.payload[..];
-        let handshake = SHandShake::read(&mut hs_payload, &VERSION).unwrap();
+        let handshake = SHandShake::read(&mut hs_payload, &version()).unwrap();
         assert_eq!(handshake.next_state, ConnectionState::Login);
 
         // 2. Server receives SLoginStart
         let raw_login_start = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_login_start.id, SLoginStart::to_id(VERSION));
+        assert_eq!(raw_login_start.id, SLoginStart::to_id(version()));
         let mut ls_payload = &raw_login_start.payload[..];
-        let login_start = SLoginStart::read(&mut ls_payload, &VERSION).unwrap();
+        let login_start = SLoginStart::read(&mut ls_payload, &version()).unwrap();
         assert_eq!(login_start.name.as_ref(), "BOT_1");
 
         // 3. Server sends CEncryptionRequest
         let verify_token = [9u8, 8, 7, 6];
-        let enc_req = CEncryptionRequest::new("", &server_public_key_der, &verify_token, false);
+        let enc_req = CEncryptionRequest::new(0, "", &server_public_key_der, &verify_token, false);
         let mut enc_req_buf = Vec::new();
         Client::write_packet(&enc_req, &mut enc_req_buf).unwrap();
         server_encoder
@@ -1515,27 +1743,34 @@ mod tests {
 
         // 4. Server receives SEncryptionResponse (unencrypted)
         let raw_enc_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_enc_resp.id, SEncryptionResponse::to_id(VERSION));
+        assert_eq!(raw_enc_resp.id, SEncryptionResponse::to_id(version()));
         let mut enc_resp_payload = &raw_enc_resp.payload[..];
-        let enc_resp = SEncryptionResponse::read(&mut enc_resp_payload, &VERSION).unwrap();
+        let enc_resp = SEncryptionResponse::read(&mut enc_resp_payload, &version()).unwrap();
+        let SEncryptionResponse::Rsa {
+            shared_secret: encrypted_shared_secret,
+            verify_token: encrypted_verify_token,
+        } = enc_resp
+        else {
+            panic!("expected an RSA encryption response");
+        };
 
         // Decrypt shared secret and verify token
         let decrypted_secret = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &enc_resp.shared_secret)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_shared_secret)
             .unwrap();
         let decrypted_token = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &enc_resp.verify_token)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_verify_token)
             .unwrap();
         assert_eq!(decrypted_token.as_slice(), &verify_token);
         let shared_secret: [u8; 16] = decrypted_secret.try_into().unwrap();
 
         // Enable encryption on server
-        server_decoder.set_encryption(&shared_secret).unwrap();
-        server_encoder.set_encryption(&shared_secret).unwrap();
+        server_decoder.set_encryption(&shared_secret, &shared_secret).unwrap();
+        server_encoder.set_encryption(&shared_secret, &shared_secret).unwrap();
 
         // 5. Server sends encrypted CLoginSuccess
         let bot_uuid = Uuid::new_v4();
-        let login_success = CLoginSuccess::new(&bot_uuid, "BOT_1", &[], false, Uuid::new_v4());
+        let login_success = CLoginSuccess::new(&bot_uuid, "BOT_1", &[], false, Uuid::new_v4(), 0);
         let mut ls_buf = Vec::new();
         Client::write_packet(&login_success, &mut ls_buf).unwrap();
         server_encoder.write_packet(ls_buf.into()).await.unwrap();
@@ -1543,11 +1778,16 @@ mod tests {
 
         // 6. Server receives encrypted SLoginAcknowledged
         let raw_login_ack = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_login_ack.id, SLoginAcknowledged::to_id(VERSION));
+        assert_eq!(raw_login_ack.id, SLoginAcknowledged::to_id(version()));
 
-        // 7. Server receives encrypted SKnownPacks
+        // 7. Server asks for known packs and receives encrypted SKnownPacks
+        let known_packs = CKnownPacks::new(&[]);
+        let mut kp_buf = Vec::new();
+        Client::write_packet(&known_packs, &mut kp_buf).unwrap();
+        server_encoder.write_packet(kp_buf.into()).await.unwrap();
+        server_encoder.flush().await.unwrap();
         let raw_known_packs = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_known_packs.id, SKnownPacks::to_id(VERSION));
+        assert_eq!(raw_known_packs.id, SKnownPacks::to_id(version()));
 
         // 8. Server sends encrypted CFinishConfig
         let finish_config = CFinishConfig;
@@ -1558,7 +1798,7 @@ mod tests {
 
         // 9. Server receives encrypted SAcknowledgeFinishConfig
         let raw_ack_finish = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_ack_finish.id, SAcknowledgeFinishConfig::to_id(VERSION));
+        assert_eq!(raw_ack_finish.id, SAcknowledgeFinishConfig::to_id(version()));
 
         // 10. Server sends encrypted CLogin and CPlayerPosition
         let spawn_data = PlayerSpawnData::new(
@@ -1587,7 +1827,7 @@ mod tests {
             false,
         );
         let mut login_buf = Vec::new();
-        Client::write_packet(&login_packet, &mut login_buf).unwrap();
+        write_play_packet(&login_packet, &mut login_buf);
         server_encoder.write_packet(login_buf.into()).await.unwrap();
 
         let player_pos = CPlayerPosition::new(
@@ -1599,19 +1839,19 @@ mod tests {
             Vec::new(),
         );
         let mut pos_buf = Vec::new();
-        Client::write_packet(&player_pos, &mut pos_buf).unwrap();
+        write_play_packet(&player_pos, &mut pos_buf);
         server_encoder.write_packet(pos_buf.into()).await.unwrap();
         server_encoder.flush().await.unwrap();
 
         // 11. Server receives encrypted SPlayerLoaded
         let raw_loaded = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_loaded.id, SPlayerLoaded::to_id(VERSION));
+        assert_eq!(raw_loaded.id, SPlayerLoaded::to_id(version()));
 
         // 12. Server receives encrypted SConfirmTeleport
         let raw_teleport_confirm = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_teleport_confirm.id, SConfirmTeleport::to_id(VERSION));
+        assert_eq!(raw_teleport_confirm.id, SConfirmTeleport::to_id(version()));
         let mut conf_payload = &raw_teleport_confirm.payload[..];
-        let confirm = SConfirmTeleport::read(&mut conf_payload, &VERSION).unwrap();
+        let confirm = SConfirmTeleport::read(&mut conf_payload, &version()).unwrap();
         assert_eq!(confirm.teleport_id.0, 101);
 
         // Verify bot state
@@ -1626,9 +1866,9 @@ mod tests {
         client.send_message("Bot connected successfully!").await;
 
         let raw_chat = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_chat.id, SChatMessage::to_id(VERSION));
+        assert_eq!(raw_chat.id, SChatMessage::to_id(version()));
         let mut chat_payload = &raw_chat.payload[..];
-        let chat = SChatMessage::read(&mut chat_payload, &VERSION).unwrap();
+        let chat = SChatMessage::read(&mut chat_payload, &version()).unwrap();
         assert_eq!(chat.message, "Bot connected successfully!");
 
         client.close().await;
@@ -1636,7 +1876,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_compression_starts_after_login_acknowledged_from_26_4() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let connect_handle = tokio::spawn(async move {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let client = Arc::new(Client::new(stream));
+            client.join_server(addr, "BOT_26_4".to_string()).await;
+            client
+        });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let client = connect_handle.await.unwrap();
+
+        let (server_reader, server_writer) = server_stream.into_split();
+        let mut server_decoder = TCPNetworkDecoder::new(BufReader::new(server_reader));
+        let mut server_encoder = TCPNetworkEncoder::new(BufWriter::new(server_writer));
+
+        let client_proc = client.clone();
+        let proc_handle = tokio::spawn(async move {
+            while !client_proc.closed.load(Ordering::Relaxed) {
+                if !client_proc.process_packets().await {
+                    break;
+                }
+            }
+        });
+
+        server_decoder.get_raw_packet().await.unwrap(); // SHandShake
+        server_decoder.get_raw_packet().await.unwrap(); // SLoginStart
+
+        // CSetCompression and CLoginSuccess are both sent uncompressed
+        let mut buf = Vec::new();
+        Client::write_packet(
+            &CSetCompression {
+                threshold: VarInt(64),
+            },
+            &mut buf,
+        )
+        .unwrap();
+        server_encoder.write_packet(buf.into()).await.unwrap();
+        let bot_uuid = Uuid::new_v4();
+        let mut buf = Vec::new();
+        Client::write_packet(
+            &CLoginSuccess::new(&bot_uuid, "BOT_26_4", &[], false, Uuid::new_v4(), 2),
+            &mut buf,
+        )
+        .unwrap();
+        server_encoder.write_packet(buf.into()).await.unwrap();
+        server_encoder.flush().await.unwrap();
+
+        // The acknowledgement is still uncompressed...
+        let raw_login_ack = server_decoder.get_raw_packet().await.unwrap();
+        assert_eq!(raw_login_ack.id, SLoginAcknowledged::to_id(version()));
+
+        // ...and everything after it is compressed
+        server_decoder.set_compression(64);
+        server_encoder.set_compression((64, 6));
+        let mut buf = Vec::new();
+        Client::write_packet(&CKnownPacks::new(&[]), &mut buf).unwrap();
+        server_encoder.write_packet(buf.into()).await.unwrap();
+        server_encoder.flush().await.unwrap();
+        let raw_known_packs = server_decoder.get_raw_packet().await.unwrap();
+        assert_eq!(raw_known_packs.id, SKnownPacks::to_id(version()));
+
+        client.close().await;
+        proc_handle.abort();
+    }
+
+    #[tokio::test]
     async fn test_full_join_handshake_flow_with_encryption_and_compression() {
+        speak_v26_3();
         use pumpkin_data::dimension::Dimension;
         use pumpkin_protocol::java::client::play::PlayerSpawnData;
         use rsa::RsaPrivateKey;
@@ -1682,7 +1992,7 @@ mod tests {
         assert_eq!(raw_handshake.id, 0);
 
         let raw_login_start = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_login_start.id, SLoginStart::to_id(VERSION));
+        assert_eq!(raw_login_start.id, SLoginStart::to_id(version()));
 
         // 2. Server sends CSetCompression (threshold 256)
         let set_comp = CSetCompression {
@@ -1698,7 +2008,7 @@ mod tests {
 
         // 3. Server sends CEncryptionRequest (now compressed/uncompressed according to threshold)
         let verify_token = [3u8, 2, 1, 0];
-        let enc_req = CEncryptionRequest::new("", &server_public_key_der, &verify_token, false);
+        let enc_req = CEncryptionRequest::new(0, "", &server_public_key_der, &verify_token, false);
         let mut enc_req_buf = Vec::new();
         Client::write_packet(&enc_req, &mut enc_req_buf).unwrap();
         server_encoder
@@ -1709,38 +2019,50 @@ mod tests {
 
         // 4. Server receives SEncryptionResponse
         let raw_enc_resp = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_enc_resp.id, SEncryptionResponse::to_id(VERSION));
+        assert_eq!(raw_enc_resp.id, SEncryptionResponse::to_id(version()));
         let mut enc_resp_payload = &raw_enc_resp.payload[..];
-        let enc_resp = SEncryptionResponse::read(&mut enc_resp_payload, &VERSION).unwrap();
+        let enc_resp = SEncryptionResponse::read(&mut enc_resp_payload, &version()).unwrap();
+        let SEncryptionResponse::Rsa {
+            shared_secret: encrypted_shared_secret,
+            verify_token: encrypted_verify_token,
+        } = enc_resp
+        else {
+            panic!("expected an RSA encryption response");
+        };
 
         let decrypted_secret = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &enc_resp.shared_secret)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_shared_secret)
             .unwrap();
         let decrypted_token = server_private_key
-            .decrypt(Pkcs1v15Encrypt, &enc_resp.verify_token)
+            .decrypt(Pkcs1v15Encrypt, &encrypted_verify_token)
             .unwrap();
         assert_eq!(decrypted_token.as_slice(), &verify_token);
         let shared_secret: [u8; 16] = decrypted_secret.try_into().unwrap();
 
         // Enable encryption on server (with compression already enabled)
-        server_decoder.set_encryption(&shared_secret).unwrap();
-        server_encoder.set_encryption(&shared_secret).unwrap();
+        server_decoder.set_encryption(&shared_secret, &shared_secret).unwrap();
+        server_encoder.set_encryption(&shared_secret, &shared_secret).unwrap();
 
         // 5. Server sends encrypted & compressed CLoginSuccess
         let bot_uuid = Uuid::new_v4();
         let login_success =
-            CLoginSuccess::new(&bot_uuid, "BOT_COMPRESSED", &[], false, Uuid::new_v4());
+            CLoginSuccess::new(&bot_uuid, "BOT_COMPRESSED", &[], false, Uuid::new_v4(), 0);
         let mut ls_buf = Vec::new();
         Client::write_packet(&login_success, &mut ls_buf).unwrap();
         server_encoder.write_packet(ls_buf.into()).await.unwrap();
         server_encoder.flush().await.unwrap();
 
-        // 6. Server receives encrypted & compressed SLoginAcknowledged & SKnownPacks
+        // 6. Server receives encrypted & compressed SLoginAcknowledged, then asks for known packs
         let raw_login_ack = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_login_ack.id, SLoginAcknowledged::to_id(VERSION));
+        assert_eq!(raw_login_ack.id, SLoginAcknowledged::to_id(version()));
 
+        let known_packs = CKnownPacks::new(&[]);
+        let mut kp_buf = Vec::new();
+        Client::write_packet(&known_packs, &mut kp_buf).unwrap();
+        server_encoder.write_packet(kp_buf.into()).await.unwrap();
+        server_encoder.flush().await.unwrap();
         let raw_known_packs = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_known_packs.id, SKnownPacks::to_id(VERSION));
+        assert_eq!(raw_known_packs.id, SKnownPacks::to_id(version()));
 
         // 7. Server sends encrypted & compressed CFinishConfig
         let finish_config = CFinishConfig;
@@ -1751,7 +2073,7 @@ mod tests {
 
         // 8. Server receives encrypted & compressed SAcknowledgeFinishConfig
         let raw_ack_finish = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_ack_finish.id, SAcknowledgeFinishConfig::to_id(VERSION));
+        assert_eq!(raw_ack_finish.id, SAcknowledgeFinishConfig::to_id(version()));
 
         // 9. Server sends encrypted & compressed CLogin and CPlayerPosition
         let spawn_data = PlayerSpawnData::new(
@@ -1780,7 +2102,7 @@ mod tests {
             false,
         );
         let mut login_buf = Vec::new();
-        Client::write_packet(&login_packet, &mut login_buf).unwrap();
+        write_play_packet(&login_packet, &mut login_buf);
         server_encoder.write_packet(login_buf.into()).await.unwrap();
 
         let player_pos = CPlayerPosition::new(
@@ -1792,18 +2114,18 @@ mod tests {
             Vec::new(),
         );
         let mut pos_buf = Vec::new();
-        Client::write_packet(&player_pos, &mut pos_buf).unwrap();
+        write_play_packet(&player_pos, &mut pos_buf);
         server_encoder.write_packet(pos_buf.into()).await.unwrap();
         server_encoder.flush().await.unwrap();
 
         // 10. Server receives encrypted & compressed SPlayerLoaded and SConfirmTeleport
         let raw_loaded = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_loaded.id, SPlayerLoaded::to_id(VERSION));
+        assert_eq!(raw_loaded.id, SPlayerLoaded::to_id(version()));
 
         let raw_confirm = server_decoder.get_raw_packet().await.unwrap();
-        assert_eq!(raw_confirm.id, SConfirmTeleport::to_id(VERSION));
+        assert_eq!(raw_confirm.id, SConfirmTeleport::to_id(version()));
         let mut conf_payload = &raw_confirm.payload[..];
-        let confirm = SConfirmTeleport::read(&mut conf_payload, &VERSION).unwrap();
+        let confirm = SConfirmTeleport::read(&mut conf_payload, &version()).unwrap();
         assert_eq!(confirm.teleport_id.0, 77);
 
         // Verify bot state
