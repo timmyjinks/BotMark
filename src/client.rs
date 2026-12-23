@@ -10,8 +10,10 @@ use pumpkin_protocol::java::client::login::{
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CChunkBatchEnd, CChunkData, CCombatDeath, CEntityStatus, CEntityVelocity, CKeepAlive, CLogin,
     CMultiBlockUpdate, CPlayDisconnect, CPlayerPosition, CPlayerSpawnPosition, CRespawn, CSetContainerContent,
-    CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CUnloadChunk,
+    CCloseContainer, COpenScreen, CSetContainerSlot, CSetHealth, CSetPlayerInventory,
+    CSetSelectedSlot, CSoundEffect, CUnloadChunk,
 };
+use pumpkin_protocol::codec::item_stack_seralizer::OptionalItemStackHash;
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
 use pumpkin_protocol::java::server::config::{SAcknowledgeFinishConfig, SConfigPong, SKnownPacks};
@@ -21,7 +23,7 @@ use pumpkin_protocol::java::server::login::{SEncryptionResponse, SLoginAcknowled
 use pumpkin_protocol::java::server::play::{
     FLAG_HORIZONTAL_COLLISION, FLAG_ON_GROUND, SChatMessage, SChunkBatch, SClientCommand, SConfirmTeleport, SKeepAlive, SPlayerAction, SPlayerLoaded,
     SPlayerPosition, SPlayerPositionRotation, SPlayerRotation, SSetHeldItem, SSetPlayerGround, SSwingArm,
-    SUseItemOn, Status,
+    SClickSlot, SCloseContainer, SUseItem, SUseItemOn, SlotActionType, Status,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::NetworkWriteExt;
@@ -30,6 +32,7 @@ use pumpkin_protocol::{
     ClientPacket, CompressionLevel, CompressionThreshold, ConnectionState, PacketDecodeError,
     RawPacket, ServerPacket,
 };
+use pumpkin_data::sound::Sound;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -52,10 +55,33 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::agent::{Action, Agent, Senses};
+use crate::agent::{Action, Agent, ClickMode, Senses};
 use crate::inventory::Inventory;
 use crate::world::{self, World};
 use crate::{Args, Behavior};
+
+/// How far from the bot a bobber's splash still counts as its own. Casts land a few blocks out.
+const BITE_RANGE: f64 = 12.0;
+
+/// Reads a play sound packet (1.19.3 and later): the sound's registry id and where it played,
+/// in blocks. The wire gives a registry id plus one, or zero then the sound's name inline.
+pub fn parse_sound(mut bytes: &[u8]) -> Option<(u16, (f64, f64, f64))> {
+    let tag = bytes.get_var_int().ok()?.0;
+    let sound = if tag > 0 {
+        u16::try_from(tag - 1).ok()?
+    } else {
+        let name = bytes.get_str().ok()?;
+        // An optional fixed range follows the name.
+        if bytes.get_bool().ok()? {
+            bytes.get_f32_be().ok()?;
+        }
+        let id = Sound::from_name(name.strip_prefix("minecraft:").unwrap_or(&name))?;
+        id as u16
+    };
+    bytes.get_var_int().ok()?;
+    let mut coord = || Some(f64::from(bytes.get_i32_be().ok()?) / 8.0);
+    Some((sound, (coord()?, coord()?, coord()?)))
+}
 
 static VERSION: OnceLock<JavaMinecraftVersion> = OnceLock::new();
 
@@ -142,6 +168,8 @@ pub struct Client {
     message_count: AtomicU32,
     is_loaded: AtomicBool,
     pub is_dead: AtomicBool,
+    /// Food level out of 20, from the server's health updates.
+    food: AtomicU32,
     swing_cooldown: AtomicU32,
 
     // Position & Physics
@@ -150,6 +178,8 @@ pub struct Client {
     current_z: AtomicCell<f64>,
     on_ground: AtomicBool,
     horizontal_collision: AtomicBool,
+    /// A fishing bobber splashed near us; the agent clears it by reading it.
+    bite: AtomicBool,
     world: Arc<World>,
 
     velocity_x: AtomicCell<f64>,
@@ -211,6 +241,7 @@ impl Client {
             closed: AtomicBool::new(false),
             is_loaded: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
+            food: AtomicU32::new(20),
             close_interrupt: Arc::new(Notify::new()),
             pending_compression: AtomicCell::new(None),
 
@@ -234,6 +265,7 @@ impl Client {
             current_z: AtomicCell::new(0.0),
             on_ground: AtomicBool::new(true),
             horizontal_collision: AtomicBool::new(false),
+            bite: AtomicBool::new(false),
             world,
 
             velocity_x: AtomicCell::new(0.0),
@@ -484,6 +516,8 @@ impl Client {
                 in_water,
                 horizontal_collision: self.horizontal_collision.load(Ordering::Relaxed),
                 inventory: &inventory,
+                food: self.food.load(Ordering::Relaxed),
+                bite: self.bite.swap(false, Ordering::Relaxed),
             })
         };
 
@@ -529,11 +563,24 @@ impl Client {
                     self.inventory.lock().unwrap().selected = slot;
                     self.send_packet(&SSetHeldItem { slot: slot as i16 }).await;
                 }
-                Action::Place {
+                Action::UseOn {
                     against,
                     face,
                     cursor,
+                    yaw,
                 } => {
+                    if let Some(yaw) = yaw {
+                        // Stairs and doors face the way we look, so turn there first.
+                        self.current_yaw.store(yaw);
+                        self.last_sent_yaw.store(yaw);
+                        self.send_packet(&SPlayerRotation {
+                            yaw,
+                            pitch: self.current_pitch.load(),
+                            ground: on_ground,
+                            horizontal_collision: false,
+                        })
+                        .await;
+                    }
                     let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                     self.send_packet(&SUseItemOn {
                         hand: VarInt(0),
@@ -543,6 +590,47 @@ impl Client {
                         inside_block: false,
                         is_against_world_border: false,
                         sequence: VarInt(sequence),
+                    })
+                    .await;
+                }
+                Action::UseItem => {
+                    let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.send_packet(&SUseItem {
+                        hand: VarInt(0),
+                        sequence: VarInt(sequence),
+                        yaw: self.current_yaw.load(),
+                        pitch: self.current_pitch.load(),
+                    })
+                    .await;
+                }
+                Action::Click {
+                    window,
+                    state_id,
+                    slot,
+                    button,
+                    mode,
+                } => {
+                    self.send_packet(&SClickSlot {
+                        sync_id: VarInt(window),
+                        revision: VarInt(state_id),
+                        slot,
+                        button,
+                        mode: match mode {
+                            ClickMode::Pickup => SlotActionType::Pickup,
+                            ClickMode::QuickMove => SlotActionType::QuickMove,
+                            ClickMode::Swap => SlotActionType::Swap,
+                            ClickMode::Throw => SlotActionType::Throw,
+                        },
+                        length_of_array: VarInt(0),
+                        array_of_changed_slots: Vec::new(),
+                        carried_item: OptionalItemStackHash(None),
+                    })
+                    .await;
+                }
+                Action::CloseWindow(window) => {
+                    self.inventory.lock().unwrap().open = None;
+                    self.send_packet(&SCloseContainer {
+                        window_id: VarInt(window),
                     })
                     .await;
                 }
@@ -1069,8 +1157,21 @@ impl Client {
                     self.respawn().await;
                 }
             }
+            id if id == CSoundEffect::to_id(version()) => {
+                // The server plays the splash at the bobber when a fish bites.
+                if let Some((sound, (sx, sy, sz))) = parse_sound(bytebuf)
+                    && sound == Sound::EntityFishingBobberSplash as u16
+                {
+                    let (x, y, z) = (self.current_x.load(), self.current_y.load(), self.current_z.load());
+                    if (sx - x).hypot(sz - z) <= BITE_RANGE && (sy - y).abs() <= BITE_RANGE {
+                        self.bite.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             id if id == CSetHealth::to_id(version()) => {
                 let health = bytebuf.get_f32()?;
+                let food = bytebuf.get_var_int()?.0;
+                self.food.store(food.clamp(0, 20) as u32, Ordering::Relaxed);
                 if health <= 0.0 {
                     self.respawn().await;
                 } else {
@@ -1118,6 +1219,12 @@ impl Client {
                     crate::colony::Colony::shared()
                         .set_world_spawn(spawn.location.0.x, spawn.location.0.z);
                 }
+            }
+            id if id == COpenScreen::to_id(version()) => {
+                self.read_inventory(&mut bytebuf, Inventory::read_open_screen);
+            }
+            id if id == CCloseContainer::to_id(version()) => {
+                self.inventory.lock().unwrap().open = None;
             }
             id if id == CSetSelectedSlot::to_id(version()) => {
                 let slot = bytebuf.get_var_int()?.0;
@@ -1197,6 +1304,35 @@ impl Client {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    fn sound_packet(tag: i32, name: Option<&str>, position: (i32, i32, i32)) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.write_var_int(&VarInt(tag)).unwrap();
+        if let Some(name) = name {
+            bytes.write_string(name).unwrap();
+            // No fixed range.
+            bytes.push(0);
+        }
+        bytes.write_var_int(&VarInt(7)).unwrap();
+        for v in [position.0, position.1, position.2] {
+            bytes.extend(v.to_be_bytes());
+        }
+        bytes.extend(1.0f32.to_be_bytes());
+        bytes.extend(1.0f32.to_be_bytes());
+        bytes.extend(42i64.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parses_sound_by_registry_id_and_by_name() {
+        let splash = Sound::EntityFishingBobberSplash as u16;
+        let by_id = sound_packet(i32::from(splash) + 1, None, (80, -16, 12));
+        assert_eq!(parse_sound(&by_id), Some((splash, (10.0, -2.0, 1.5))));
+        let by_name = sound_packet(0, Some("minecraft:entity.fishing_bobber.splash"), (8, 16, 24));
+        assert_eq!(parse_sound(&by_name), Some((splash, (1.0, 2.0, 3.0))));
+        assert_eq!(parse_sound(&by_id[..3]), None);
+        assert_eq!(parse_sound(&sound_packet(0, Some("minecraft:no.such"), (0, 0, 0))), None);
+    }
 
     #[test]
     fn test_lp_vector_3d_round_trip() {

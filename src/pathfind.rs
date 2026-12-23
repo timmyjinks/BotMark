@@ -4,15 +4,18 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
-use pumpkin_data::{Block, BlockStateId};
+use pumpkin_data::{Block, BlockStateId, tag};
 
 use crate::world::{self, AIR, WorldView};
 
 pub type Pos = (i32, i32, i32);
 
 const MAX_DROP: i32 = 3;
-const SWIM_COST: f32 = 4.0;
+/// Swimming is slow and climbing out is hard, so paths go round water when they can.
+const SWIM_COST: f32 = 12.0;
 const JUMP_COST: f32 = 0.5;
+/// How far a search that got no closer to its target must have reached to be worth following.
+const MIN_ESCAPE_DISTANCE: f32 = 6.0;
 
 /// What occupies a block, as far as walking through or standing on it goes.
 fn top_of_collision(state: u16) -> Option<f64> {
@@ -46,13 +49,21 @@ pub fn is_water(state: u16) -> bool {
     state != AIR && BlockStateId::new_or_air(state).to_state().is_liquid() && !is_hazard(state)
 }
 
+/// A wooden door, which bots open to walk through.
+pub fn is_door(state: u16) -> bool {
+    state != AIR
+        && tag::Block::MINECRAFT_WOODEN_DOORS
+            .1
+            .contains(&BlockStateId::new_or_air(state).to_block().id.as_u16())
+}
+
 /// Feet can be in blocks no taller than a slab, which the physics steps onto.
 fn feet_passable(state: u16) -> bool {
-    !is_hazard(state) && top_of_collision(state).is_none_or(|top| top <= 0.5)
+    is_door(state) || !is_hazard(state) && top_of_collision(state).is_none_or(|top| top <= 0.5)
 }
 
 fn head_passable(state: u16) -> bool {
-    !is_hazard(state) && top_of_collision(state).is_none()
+    is_door(state) || !is_hazard(state) && top_of_collision(state).is_none()
 }
 
 /// Something to stand on that isn't taller than a block, so fences and walls aren't.
@@ -205,6 +216,7 @@ pub fn find_path(
     });
     let mut closest = (heuristic(from, target), from);
     let mut visited = 0;
+    let mut out_of_budget = false;
 
     while let Some(Open { g, pos, .. }) = open.pop() {
         if best_g.get(&pos).is_some_and(|&best| g > best) {
@@ -222,6 +234,7 @@ pub fn find_path(
         }
         visited += 1;
         if visited >= budget {
+            out_of_budget = true;
             break;
         }
         neighbors(view, pos, &mut moves);
@@ -239,6 +252,19 @@ pub fn find_path(
         }
     }
 
+    if closest.1 == from && out_of_budget {
+        // Nothing got closer to the target, as in a hollow whose way out leads away from it.
+        // Head for the furthest place the search reached, so the next search starts from
+        // somewhere new rather than failing again from here.
+        let furthest = best_g
+            .keys()
+            .map(|&pos| (heuristic(from, pos), pos))
+            .filter(|&(distance, _)| distance >= MIN_ESCAPE_DISTANCE)
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let Some((_, pos)) = furthest {
+            closest.1 = pos;
+        }
+    }
     (closest.1 != from).then(|| Path {
         nodes: rebuild(&came_from, from, closest.1),
         complete: false,
@@ -334,5 +360,27 @@ mod tests {
         .unwrap();
         assert!(!found.complete);
         assert!(found.nodes.last().unwrap().0 > 0);
+    }
+
+    #[test]
+    fn leaves_a_hollow_when_the_budget_runs_out() {
+        let world = flat_test_world();
+        // A ring wall two high round the start, open only on the far side from the target, and
+        // a long wall beyond so the way out leads away from the target.
+        for x in -3i32..=3 {
+            for z in -3i32..=3 {
+                if x.abs() == 3 || z.abs() == 3 {
+                    world.set_block(x, 64, z, STONE);
+                    world.set_block(x, 65, z, STONE);
+                }
+            }
+        }
+        world.set_block(-3, 64, 0, 0);
+        world.set_block(-3, 65, 0, 0);
+        let found = find_path(&world.view(), (2, 64, 0), (300, 64, 0), 30, |pos| pos == (300, 64, 0))
+            .expect("a partial path out of the hollow");
+        assert!(!found.complete);
+        let end = *found.nodes.last().unwrap();
+        assert!(heuristic((2, 64, 0), end) >= MIN_ESCAPE_DISTANCE);
     }
 }

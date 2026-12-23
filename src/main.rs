@@ -13,6 +13,9 @@ mod client;
 mod colony;
 mod inventory;
 mod pathfind;
+mod recipes;
+mod roles;
+mod schematic;
 mod world;
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
