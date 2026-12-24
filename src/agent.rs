@@ -391,6 +391,11 @@ pub struct Agent {
     clearing: Option<Dig>,
     /// The tree no path leads to, which we are digging a straight way to instead.
     tunneling: Option<Pos>,
+    /// Blocks that wouldn't break while digging out of a hole, and the spot we were digging
+    /// out of. Escapes from there try other ways first, so a block the server won't let go of
+    /// doesn't hold the bot in the hole for good.
+    escape_failed: Vec<Pos>,
+    escape_spot: Option<Pos>,
 }
 
 impl Default for Agent {
@@ -539,6 +544,8 @@ impl Agent {
             keep_clear: Vec::new(),
             clearing: None,
             tunneling: None,
+            escape_failed: Vec::new(),
+            escape_spot: None,
         }
     }
 
@@ -961,15 +968,37 @@ impl Agent {
             }
             dig.finished = true;
         }
-        // Give the server a second to tell us the block is gone, then try again.
+        // Give the server a second to tell us the block is gone. A busy server ticks slower
+        // than we do and can get the finish before it counts the block as dug, so first finish
+        // again without starting over: a new start would set its count back to nothing.
         if dig.finished && dig.ticks >= dig.needed + 20 {
             dig.attempts += 1;
-            if dig.attempts >= 2 {
-                log::debug!("Bot {} couldn't break {:?}", self.id, dig.pos);
-                return DigResult::Failed;
+            match dig.attempts {
+                1 => {
+                    actions.push(Action::FinishDig {
+                        pos: dig.pos,
+                        face: dig.face,
+                    });
+                    dig.ticks = dig.needed;
+                }
+                2 => {
+                    dig.ticks = 0;
+                    dig.finished = false;
+                }
+                _ => {
+                    log::debug!(
+                        "Bot {} couldn't break {} at {:?} holding {} (on ground {}, {} ticks a try, eyes {:.2} away)",
+                        self.id,
+                        BlockStateId::new_or_air(state).to_block().name,
+                        dig.pos,
+                        Item::from_id(senses.inventory.held().item).map_or("nothing", |i| i.registry_key),
+                        senses.on_ground,
+                        dig.needed,
+                        reach_distance(senses.eyes(), dig.pos),
+                    );
+                    return DigResult::Failed;
+                }
             }
-            dig.ticks = 0;
-            dig.finished = false;
         }
         DigResult::Digging(dig)
     }
@@ -2280,17 +2309,27 @@ impl Agent {
     /// Cuts a step into the side of the hole we're in, towards town, and climbs onto it, a
     /// block at a time until we can walk again.
     fn escape(&mut self, senses: &Senses, dig: Option<Dig>, steps: u32, from: Pos, actions: &mut Vec<Action>) -> Task {
+        if self.escape_spot != Some(from) {
+            self.escape_spot = Some(from);
+            self.escape_failed.clear();
+        }
         if let Some(dig) = dig {
+            let pos = dig.pos;
             return match self.dig(senses, dig, actions) {
                 DigResult::Digging(dig) => Task::Escape { dig: Some(dig), steps, from },
                 DigResult::Done => Task::Escape { dig: None, steps, from },
-                DigResult::Failed => self.abort_escape(),
+                DigResult::Failed => {
+                    self.escape_failed.push(pos);
+                    self.abort_escape()
+                }
             };
         }
         let here = senses.here();
         if here.1 > from.1 {
             // Up a block: see whether we can walk from here.
             self.stuck = 0;
+            self.escape_spot = None;
+            self.escape_failed.clear();
             return self.rest();
         }
         if steps >= 8 {
@@ -2313,7 +2352,7 @@ impl Agent {
             let cells = [(here.0, here.1 + 2, here.2), step, (step.0, step.1 + 1, step.2)];
             // A step needs something to stand on, and nothing in the way we can't break.
             if !world::has_collision(view.block(step.0, here.1, step.2))
-                || cells.iter().any(|&c| !breakable(c) || liquid(c))
+                || cells.iter().any(|&c| !breakable(c) || liquid(c) || self.escape_failed.contains(&c))
             {
                 continue;
             }
@@ -2336,6 +2375,8 @@ impl Agent {
             actions.push(Action::Jump);
             return Task::Escape { dig: None, steps: steps + 1, from };
         }
+        // Every way out is one we failed at: the next escape tries them all again.
+        self.escape_failed.clear();
         self.abort_escape()
     }
 
@@ -3335,6 +3376,33 @@ mod tests {
             inventory,
             food,
         }
+    }
+
+    #[test]
+    fn escape_tries_another_side_after_a_block_wont_break() {
+        let world = flat_test_world();
+        // Standing at the bottom of a hole two blocks deep.
+        world.set_block(0, 62, 0, 0);
+        world.set_block(0, 63, 0, 0);
+        let empty = Inventory::default();
+        let senses = Senses { pos: (0.5, 62.0, 0.5), ..senses_at(&world, &empty, false, 20) };
+        let from = senses.here();
+        let mut agent = Agent::new();
+        let mut actions = Vec::new();
+        let first = match agent.escape(&senses, None, 0, from, &mut actions) {
+            Task::Escape { dig: Some(dig), .. } => dig,
+            other => panic!("expected a step to dig, got {other:?}"),
+        };
+        // The server never lets that block go: the next try cuts a step elsewhere.
+        agent.escape_failed.push(first.pos);
+        match agent.escape(&senses, None, 0, from, &mut actions) {
+            Task::Escape { dig: Some(dig), .. } => assert_ne!(dig.pos, first.pos),
+            other => panic!("expected another step to dig, got {other:?}"),
+        }
+        // Out of the hole, the failures are forgotten.
+        let up = Senses { pos: (1.5, 63.0, 0.5), ..senses_at(&world, &empty, false, 20) };
+        agent.escape(&up, None, 0, from, &mut actions);
+        assert!(agent.escape_failed.is_empty());
     }
 
     #[test]
