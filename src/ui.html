@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BotMark colony</title>
+<style>
+  :root {
+    --bg: #11140e; --panel: #1a1e16; --raised: #22271d; --line: #2d3327; --line2: #454d3c;
+    --text: #edeee6; --dim: #a5ab99; --faint: #7d8472;
+    --grass: #86c454; --warn: #f0b03f; --bad: #f0705c; --info: #6bb0ee; --build: #ee9552;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; min-width: 0; }
+  html { color-scheme: dark; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body.stale main { opacity: .5; }
+  h1, h2, h3, p { margin: 0; }
+  button, select, input { font: inherit; font-size: 13px; color: var(--text); background: var(--raised); border: 1px solid var(--line2); border-radius: 3px; padding: 4px 9px; }
+  button, select { cursor: pointer; }
+  button:hover:not(:disabled) { background: #2e3527; border-color: #647057; }
+  button:disabled { opacity: .3; cursor: default; }
+  :focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+  .dim { color: var(--dim); } .faint { color: var(--faint); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .num { font-variant-numeric: tabular-nums; }
+
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding: 14px 22px; border-top: 5px solid var(--grass); background: #2b2018; }
+  h1 { font-size: 20px; font-weight: 700; }
+  #where { color: #cdbfae; font-size: 13px; }
+  #conn { margin-left: auto; font-size: 13px; display: flex; align-items: center; gap: 7px; }
+  #conn::before { content: ""; width: 9px; height: 9px; background: var(--grass); }
+  #conn.down { color: var(--bad); } #conn.down::before { background: var(--bad); }
+
+  main { padding: 18px 22px 40px; max-width: 1800px; margin: 0 auto; display: grid; gap: 18px; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 410px; gap: 18px; align-items: start; }
+  .col { display: grid; gap: 18px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 15px 16px; }
+  h2 { font-size: 16px; font-weight: 650; margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+  h2 .right { margin-left: auto; font-weight: 400; font-size: 13px; color: var(--dim); }
+  h3 { font-size: 13px; font-weight: 600; color: var(--dim); }
+  .hint { font-size: 12.5px; color: var(--dim); margin-top: 10px; }
+  .empty { color: var(--dim); padding: 12px 0; }
+
+  /* headline figures */
+  #figures { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px; padding: 0; background: var(--line); overflow: hidden; }
+  .fig { background: var(--panel); padding: 12px 16px 13px; }
+  .fig b { font-size: 29px; font-weight: 680; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .fig small { font-size: 13px; color: var(--dim); margin-left: 5px; }
+  .fig p { font-size: 12.5px; color: var(--dim); }
+  .meter { height: 6px; background: #30372a; overflow: hidden; margin: 7px 0; display: flex; }
+  .meter i { display: block; height: 100%; }
+
+  /* what's stuck */
+  #stuck { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 6px 26px; }
+  .issue { display: grid; grid-template-columns: 34px 1fr; gap: 8px; font-size: 13.5px; align-items: baseline; }
+  .issue b { font-size: 19px; text-align: right; color: var(--warn); line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .issue.bad b { color: var(--bad); }
+
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
+  .chip::before { content: ""; flex: none; width: 10px; height: 10px; background: var(--c); }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; align-items: center; }
+  .filters button[aria-pressed=true] { background: #38412f; border-color: var(--grass); }
+  .filters .sp { margin-left: auto; font-size: 13px; color: var(--dim); }
+  .pinned { font-size: 12px; color: var(--warn); border: 1px solid #665020; border-radius: 2px; padding: 0 5px; }
+
+  /* map */
+  #mapwrap { position: relative; overflow: hidden; border: 1px solid var(--line2); border-radius: 3px; }
+  canvas { width: 100%; height: 560px; display: block; cursor: grab; touch-action: none; }
+  canvas.grabbing { cursor: grabbing; } canvas.over { cursor: pointer; }
+  .maptools { position: absolute; top: 10px; right: 10px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  #readout { position: absolute; left: 10px; top: 10px; font: 12px var(--mono); background: rgba(17,20,14,.85); padding: 3px 8px; color: var(--dim); pointer-events: none; }
+  #tip { position: absolute; display: none; pointer-events: none; background: #11140ef5; border: 1px solid var(--line2); border-radius: 3px; padding: 6px 9px; font-size: 13px; max-width: 270px; z-index: 3; }
+  .legend { display: flex; flex-wrap: wrap; gap: 5px 16px; margin-top: 11px; font-size: 12.5px; color: var(--dim); }
+  .legend > span { display: flex; align-items: center; gap: 6px; }
+  .sw { flex: none; width: 12px; height: 12px; }
+
+  /* bots */
+  .bot { display: grid; grid-template-columns: 82px 108px minmax(0, 1.25fr) minmax(0, 1fr) 62px; gap: 2px 12px; align-items: center; width: 100%; text-align: left; padding: 7px 8px; border-top: 1px solid var(--line); font-size: 13.5px; cursor: pointer; }
+  .bot:hover { background: var(--raised); } .bot.sel { background: #323b29; }
+  .nm { font-weight: 650; font-family: var(--mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+  .bot .job { font-size: 12.5px; color: var(--dim); }
+  .bot .job.idle { color: var(--warn); }
+  .food { display: flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; justify-content: flex-end; }
+  .food i { flex: none; width: 32px; height: 6px; background: linear-gradient(90deg, var(--k) var(--p), #30372a var(--p)); }
+  .items { display: flex; flex-wrap: wrap; gap: 2px 11px; font-size: 12.5px; color: var(--dim); }
+  .items b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .items span::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; background: var(--k); }
+
+  /* selected bot: stays in view wherever it was picked */
+  #detail { position: fixed; right: 22px; bottom: 18px; width: 390px; max-width: calc(100vw - 24px); max-height: 75vh; overflow-y: auto; z-index: 6; background: #262d1f; border-color: #647057; box-shadow: 0 10px 34px rgba(0,0,0,.6); }
+  #detail[hidden] { display: none; }
+  .kv { display: grid; grid-template-columns: 76px 1fr; gap: 5px 10px; font-size: 13.5px; }
+  .kv > :nth-child(odd) { color: var(--dim); }
+  .actions { display: flex; gap: 8px; align-items: center; margin-top: 13px; flex-wrap: wrap; }
+
+  /* roles */
+  .role { display: grid; grid-template-columns: 1fr auto auto; gap: 2px 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+  .role:first-child { border-top: 0; padding-top: 0; }
+  .role p { grid-column: 1 / -1; font-size: 12.5px; color: var(--dim); }
+  .role input { width: 54px; text-align: center; }
+  .role .ctl, .role .mv { display: flex; align-items: center; gap: 5px; }
+  .role .ctl > span, .role .ctl > button { width: 46px; text-align: center; font-size: 12.5px; padding-inline: 0; }
+  .role .mv button { padding: 2px 7px; }
+
+  .stockrow { display: grid; grid-template-columns: 58px 1fr; gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); }
+  .stockrow:first-child { border-top: 0; padding-top: 0; }
+  .stockrow h3 { padding-top: 2px; }
+  .stockrow > div { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 1px 12px; }
+  .stockrow span { color: var(--dim); font-size: 13px; }
+  .stockrow b { display: inline-block; min-width: 34px; margin-right: 7px; text-align: right; font-size: 15px; color: var(--text); font-variant-numeric: tabular-nums; }
+  .stockrow .zero, .stockrow .zero b { color: var(--faint); font-weight: 400; }
+  .sub { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .sub h3 { margin-bottom: 6px; }
+  .slots { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 6px; }
+  .slots div { background: #11140e; border: 1px solid var(--line2); padding: 5px 9px; font-size: 13px; }
+  .slots small { display: block; color: var(--dim); font-size: 12px; }
+  .ores { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  .plot { display: grid; grid-template-columns: 1fr auto; gap: 0 10px; width: 100%; text-align: left; background: none; border: 0; padding: 4px 0; font-size: 13.5px; }
+  .plot .meter { grid-column: 1 / -1; margin: 3px 0 4px; }
+  .done { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  /* jobs and log */
+  .scroll { max-height: 440px; overflow-y: auto; }
+  .jobrow { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; gap: 1px 12px; align-items: baseline; padding: 6px 4px; border-top: 1px solid var(--line); font-size: 13.5px; }
+  .jobrow .why { grid-column: 2 / -1; font-size: 12.5px; color: var(--warn); }
+  .jobrow .who { font-size: 13px; text-align: right; display: flex; flex-wrap: wrap; gap: 2px 9px; justify-content: flex-end; align-items: baseline; }
+  .at { padding: 0 6px; font: 12px/19px var(--mono); color: var(--dim); }
+  .st::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; background: var(--c); }
+  .ev { display: grid; grid-template-columns: 9px 84px minmax(0, 1fr) auto; align-items: baseline; gap: 10px; padding: 6px 4px; border-top: 1px solid var(--line); font-size: 13.5px; }
+  .ev i { width: 9px; height: 9px; }
+  .run { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 8px 4px; font-size: 13px; font-weight: 600; background: var(--raised); }
+  #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #a83324; color: #fff; padding: 9px 16px; border-radius: 3px; display: none; z-index: 10; }
+
+  @media (max-width: 1150px) { .layout { grid-template-columns: minmax(0, 1fr); } #figures { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 700px) {
+    header { padding: 12px 14px; } main { padding: 12px 12px 30px; gap: 12px; } .layout, .col { gap: 12px; }
+    #figures { grid-template-columns: repeat(2, minmax(0, 1fr)); } #stuck { grid-template-columns: minmax(0, 1fr); }
+    .fig { padding: 10px 12px; } .fig b { font-size: 24px; }
+    canvas { height: 400px; } #readout { top: auto; bottom: 40px; }
+    .bot { grid-template-columns: auto 1fr auto; } .bot .do, .bot .items { grid-column: 1 / -1; } .bot .food { grid-area: 1 / 3; }
+    .jobrow { grid-template-columns: 78px minmax(0, 1fr); } .jobrow .who { grid-column: 2; justify-content: flex-start; }
+    .ev { grid-template-columns: 9px 1fr auto; } .ev .msg { grid-column: 2 / -1; grid-row: 2; }
+    #detail { right: 12px; bottom: 12px; max-height: 60vh; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>BotMark colony</h1><span id="where"></span>
+  <span id="conn" role="status">connecting…</span>
+</header>
+<main>
+  <section id="figures" aria-label="Colony at a glance"></section>
+  <section>
+    <h2>Holding things up <span class="right" id="stucknote"></span></h2>
+    <div id="stuck"></div>
+  </section>
+  <div class="layout">
+    <div class="col">
+      <section>
+        <h2>Map <span class="right">North is up. Drag to pan, scroll to zoom, click a bot to inspect it.</span></h2>
+        <div id="mapwrap">
+          <canvas id="map"></canvas>
+          <div id="readout">x – z –</div>
+          <div class="maptools">
+            <button id="b-in" aria-label="Zoom in">+</button>
+            <button id="b-out" aria-label="Zoom out">−</button>
+            <button id="b-fit" title="Zoom to fit the whole colony">Fit colony</button>
+            <button id="b-town" title="Center on the town square">Town</button>
+          </div>
+          <div id="tip"></div>
+        </div>
+        <div class="legend" id="legend"></div>
+      </section>
+      <section>
+        <h2>Bots <span class="right" id="botcount"></span></h2>
+        <div class="filters" id="filters"></div>
+        <div id="bots"></div>
+      </section>
+      <section>
+        <h2>Jobs <span class="right" id="jobsum"></span></h2>
+        <div class="filters" id="jobfilters"></div>
+        <div class="scroll" id="jobs"></div>
+        <p class="hint">Blocked jobs wait for a material or tool. Jobs that fail rest a while, and after repeated failures are left alone. Matching unclaimed jobs share a row.</p>
+      </section>
+      <section>
+        <h2>Colony log <span class="right" id="eventnote"></span></h2>
+        <div class="scroll" id="events"></div>
+      </section>
+    </div>
+    <div class="col">
+      <section>
+        <h2>Roles <span class="right">bots now / target</span></h2>
+        <div id="roles"></div>
+        <p class="hint">Roles higher up are filled first. Type a number to force a target, or Auto to hand it back to the planner. Bots stay in a role for at least 20s, so changes take a moment.</p>
+      </section>
+      <section>
+        <h2>Stockpile <span class="right" id="chests"></span></h2>
+        <div id="stock"></div>
+        <div class="sub" id="crafted"><h3>Crafted so far</h3><div class="items" id="craftedlist"></div></div>
+      </section>
+      <section>
+        <h2>Mining and smelting</h2>
+        <div id="works"></div>
+      </section>
+      <section>
+        <h2>Buildings <span class="right" id="plotsum"></span></h2>
+        <div id="plots"></div>
+      </section>
+    </div>
+  </div>
+</main>
+<section id="detail" hidden aria-label="Selected bot"></section>
+<div id="toast" role="alert"></div>
+<script>
+const COLORS = { lumberjack: "#c98f4e", miner: "#b9c1c9", farmer: "#ead04a", crafter: "#c593ee", builder: "#ee9552", hauler: "#6bb0ee" };
+const DESC = {
+  lumberjack: "Fells trees and plants saplings. Everyone not needed elsewhere.",
+  miner: "Digs the quarry for cobblestone and mines the ore it turns up, lighting the tunnels.",
+  farmer: "Tills, plants and harvests the farm.",
+  crafter: "Sets up the square, crafts what the town needs and smelts ore at the furnace.",
+  builder: "Builds houses and the other buildings.",
+  hauler: "Empties drop-off chests into the stockpile.",
+};
+const MAP = { ground: "#1d2817", grid: "#26331e", farm: "#9a7a2c", quarry: "#79818a", oldQuarry: "#474d47", tree: "#4b9a3f", chest: "#e8b93f", depot: "#6bb0ee", table: "#c593ee", furnace: "#ff7a3d", square: "#a5dc78", plot: "#ee9552" };
+const ORES = { coal: "#5b6068", iron: "#e0b497", copper: "#e07b4f", gold: "#ffdc4a", redstone: "#ff4433", lapis: "#4a78f0", diamond: "#5cebe4", emerald: "#35d873" };
+const WORK_COLORS = { construct: COLORS.builder, craft: COLORS.crafter, mine: COLORS.miner, farm: COLORS.farmer, chop: COLORS.lumberjack, haul: COLORS.hauler };
+const STATE_COLORS = { claimed: "#86c454", open: "#a5ab99", blocked: "#f0b03f", resting: "#6bb0ee", failed: "#f0705c" };
+// Stock rows carry their group; older servers send only name and count.
+const STOCK_GROUP = { cobble: "stone", seeds: "food", wheat: "food", bread: "food" };
+const roleColor = r => COLORS[r] || "#6fc2b8";
+const oreColor = o => ORES[o] || "#fff";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const pretty = s => String(s).replace(/_/g, " ");
+const kindName = k => { const t = String(k).replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase(); return t[0].toUpperCase() + t.slice(1); };
+const n0 = n => Number(n || 0).toLocaleString();
+const plural = (n, one, many = one + "s") => `${n0(n)} ${n === 1 ? one : many}`;
+const natural = (a, b) => nameOf(a).localeCompare(nameOf(b), undefined, { numeric: true });
+const nameOf = b => b.name || `#${b.id}`;
+const fmtTime = s => s < 90 ? `${Math.floor(s)}s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
+const atButton = p => `<button class="at" data-at="${Number(p[0])},${Number(p[2])}" title="Show on map">${p.map(Number).join(" ")}</button>`;
+
+let state = null, selected = null, roleFilter = null, sortBy = "name", jobFilter = null;
+const view = { x: 0, z: 0, scale: 6, fitted: false };
+const trails = new Map();
+
+// Only touch the page where something changed, so focus, hover and scrolling survive the polling.
+function put(el, html) {
+  if (el.shown === html) return;
+  const a = document.activeElement, key = a && a !== el && el.contains(a) ? a.dataset.key : null;
+  el.innerHTML = el.shown = html;
+  if (key) { const again = [...el.querySelectorAll("[data-key]")].find(e => e.dataset.key === key); if (again) again.focus({ preventScroll: true }); }
+}
+// Don't rebuild a container while the user has a dropdown or input open inside it.
+const busy = el => { const a = document.activeElement; return a && el.contains(a) && (a.tagName === "SELECT" || a.tagName === "INPUT"); };
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = "none", 3500);
+}
+async function post(path, body) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!j.ok) toast(j.error || "Request failed");
+  } catch (e) { toast("Couldn't reach botmark"); }
+  poll();
+}
+function connected(up) {
+  $("conn").textContent = up ? "live" : state ? "disconnected, showing the last known state" : "disconnected";
+  $("conn").className = up ? "" : "down"; document.body.classList.toggle("stale", !up);
+}
+async function poll() {
+  let next;
+  try { next = await (await fetch("/api/state")).json(); } catch (e) { connected(false); return; }
+  state = next; connected(true); render();
+}
+
+const foodColor = f => f >= 14 ? "var(--grass)" : f >= 6 ? "var(--warn)" : "var(--bad)";
+const foodBar = f => `<span class="food" title="Food ${f} of 20"><i style="--k:${foodColor(f)};--p:${Math.max(0, Math.min(20, f)) * 5}%"></i>${f}</span>`;
+function itemColor(n) {
+  const ore = Object.keys(ORES).find(o => n.includes(o)); if (ore) return ORES[ore];
+  if (/pickaxe|axe|hoe|shovel|sword/.test(n)) return "#6bb0ee"; if (/sapling|leaves/.test(n)) return "#4b9a3f";
+  if (/plank|stick|fence|door|stairs|chest|table/.test(n)) return "#d0ab69"; if (/log|wood/.test(n)) return "#a06f39";
+  if (/cobble|stone|furnace/.test(n)) return "#8f979c"; if (/wheat|seed|bread|apple|carrot|potato/.test(n)) return "#ead04a";
+  return "#7d8472";
+}
+const items = list => list.length
+  ? list.slice().sort((a, b) => b[1] - a[1]).map(([n, c]) => `<span style="--k:${itemColor(n)}">${esc(pretty(n))} <b>${n0(c)}</b></span>`).join("")
+  : `<em class="faint" style="font-style:normal">empty-handed</em>`;
+const chip = (text, color) => `<span class="chip" style="--c:${color}">${esc(text)}</span>`;
+const roleChip = r => chip(r, roleColor(r));
+const pin = b => b.pinned ? ` <span class="pinned" title="The planner won't move this bot">pinned</span>` : "";
+const taskText = b => esc(b.activity) + (b.waiting_for ? `<span class="warn">, waiting for ${esc(b.waiting_for)}</span>` : "");
+const jobOf = b => (state.jobs || []).find(j => j.claimed_by === b.id);
+
+function render() {
+  const s = state;
+  s.bots.sort(natural);
+  if (selected !== null && !s.bots.some(b => b.id === selected)) selected = null;
+  s.bots.forEach(b => {
+    const t = trails.get(b.id) || [], last = t[t.length - 1];
+    if (!last || Math.hypot(last[0] - b.pos[0], last[1] - b.pos[2]) > 1.5) { t.push([b.pos[0], b.pos[2]]); if (t.length > 40) t.shift(); }
+    trails.set(b.id, t);
+  });
+  if (!view.fitted && s.center) { fitView(); view.fitted = true; }
+  const start = (s.events || []).filter(e => e.type === "start").pop(), run = start && start.run;
+  $("where").textContent = [
+    s.center ? `Town at ${s.center.join(" ")}` : "Not founded yet",
+    run && run.server, run && run.version && `Minecraft ${run.version}`,
+    start && `running ${fmtTime(Math.max(0, Date.now() / 1000 - start.time))}`,
+  ].filter(Boolean).join("  ·  ");
+  renderFigures(); renderStuck(); renderFilters(); renderBots(); renderDetail(); renderRoles(); renderStock(); renderWorks(); renderPlots(); renderJobs(); renderEvents();
+  draw();
+}
+
+function renderFigures() {
+  const s = state, n = s.bots.length, st = s.stats, q = s.quarry_info;
+  const avg = n ? s.bots.reduce((a, b) => a + b.food, 0) / n : 0, low = n ? Math.min(...s.bots.map(b => b.food)) : 0;
+  const done = s.plots.filter(p => p.finished).length;
+  const steps = s.plots.reduce((a, p) => a + (p.finished ? p.total : p.done), 0), total = s.plots.reduce((a, p) => a + p.total, 0);
+  const working = s.bots.filter(b => b.job).length;
+  const fig = (big, small, bar, note) => `<div class="fig"><b>${big}</b><small>${small}</small>${bar == null ? "" : `<div class="meter">${bar}</div>`}<p>${note}</p></div>`;
+  const bar = (pct, color) => `<i style="width:${pct}%;background:${color}"></i>`;
+  const dug = q ? Math.max(0, q.blocks - q.left - q.off_limits) : 0;
+  put($("figures"), [
+    fig(n, n === 1 ? "bot" : "bots", s.roles.filter(r => r.count).map(r => `<i style="flex:${r.count};background:${roleColor(r.role)}" title="${r.count} ${esc(r.role)}"></i>`).join(""), `${working} on a job, ${n - working} without`),
+    fig(avg.toFixed(1), "/ 20 food", bar(avg * 5, foodColor(avg)), n ? `hungriest bot at ${low}` : "no bots yet"),
+    fig(done, `/ ${s.plots.length} buildings`, bar(total ? 100 * steps / total : 0, "var(--build)"), `${n0(steps)} of ${n0(total)} blocks placed`),
+    q ? fig(n0(q.left), "quarry blocks left", bar(q.blocks ? 100 * dug / q.blocks : 0, MAP.quarry), `tunnel ${q.arms} of ${q.arms_planned} planned`)
+      : fig("–", "no quarry", "", "not opened yet"),
+    fig(n0(st.blocks_mined), "blocks mined", null, `${plural(st.trees_felled, "tree")} felled<br>${plural(st.crops_harvested, "crop")} harvested`),
+    fig(s.free_slots, "free chest slots", null, `${plural(s.chests.length, "stockpile chest")}<br>${plural(s.depots.length, "drop-off chest")}`),
+  ].join(""));
+}
+
+/** Everything in the snapshot that's slowing the town down, worst first. */
+function issues() {
+  const s = state, out = [], add = (n, text, bad = false) => { if (n) out.push({ n, text, bad }); };
+  const tally = (list, key) => { const m = new Map(); list.forEach(x => { const k = key(x); if (k) m.set(k, (m.get(k) || 0) + 1); }); return [...m].sort((a, b) => b[1] - a[1]); };
+  const starving = s.bots.filter(b => b.food < 6).length, hungry = s.bots.filter(b => b.food < 14).length - starving;
+  add(starving, `${starving === 1 ? "bot is" : "bots are"} starving`, true);
+  add(hungry, `${hungry === 1 ? "bot is" : "bots are"} hungry (food below 14)`);
+  const jobs = s.jobs || [], failed = (s.job_counts || {}).failed || 0;
+  add(failed, `${failed === 1 ? "job" : "jobs"} given up on after repeated failures`, true);
+  if (s.chests.length && s.free_slots < 6) add(s.free_slots || "0", "free slots left in the stockpile chests", !s.free_slots);
+  s.roles.forEach(r => { if (r.count < r.desired) add(r.desired - r.count, `more ${esc(r.role)}${r.desired - r.count === 1 ? "" : "s"} wanted`); });
+  tally(s.bots, b => b.waiting_for).forEach(([what, n]) => add(n, `${n === 1 ? "bot" : "bots"} waiting for ${esc(what)}`));
+  tally(jobs.filter(j => j.state === "blocked"), j => j.why || "blocked").forEach(([why, n]) => add(n, `${n === 1 ? "job" : "jobs"} blocked: ${esc(why)}`));
+  const resting = (s.job_counts || {}).resting || 0;
+  add(resting, `${resting === 1 ? "job" : "jobs"} resting after a failed try`);
+  const idle = s.bots.filter(b => !b.job).length;
+  add(idle, `${idle === 1 ? "bot has" : "bots have"} no job right now`);
+  return out;
+}
+function renderStuck() {
+  const list = issues();
+  put($("stuck"), list.length ? list.map(i => `<div class="issue${i.bad ? " bad" : ""}"><b>${i.n}</b><span>${i.text}</span></div>`).join("") : `<div class="dim">${state.bots.length ? "Nothing. Everyone is fed, equipped and working." : "No bots have checked in yet."}</div>`);
+}
+
+function renderFilters() {
+  const el = $("filters"); if (busy(el)) return;
+  const counts = {}; state.bots.forEach(b => counts[b.role] = (counts[b.role] || 0) + 1);
+  const btn = (v, label, n, color) => `<button data-key="f${esc(v)}" data-f="${esc(v)}" aria-pressed="${(roleFilter || "") === v}">${color ? chip(label, color) : label} <span class="dim num">${n}</span></button>`;
+  put(el, btn("", "All", state.bots.length) + state.roles.map(r => btn(r.role, r.role, counts[r.role] || 0, roleColor(r.role))).join("")
+    + `<label class="sp">Sort by <select id="sort">${[["name", "name"], ["role", "role"], ["food", "hungriest"], ["idle", "without a job"]].map(([v, l]) => `<option value="${v}"${sortBy === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>`);
+}
+
+function renderBots() {
+  const cmp = { name: natural, role: (a, b) => a.role.localeCompare(b.role) || natural(a, b), food: (a, b) => a.food - b.food || natural(a, b), idle: (a, b) => !!a.job - !!b.job || natural(a, b) }[sortBy];
+  const list = state.bots.filter(b => !roleFilter || b.role === roleFilter).sort(cmp);
+  $("botcount").textContent = list.length === state.bots.length ? "" : `${list.length} of ${state.bots.length}`;
+  put($("bots"), list.length ? list.map(b => `<div class="bot${selected === b.id ? " sel" : ""}" role="button" tabindex="0" data-key="b${b.id}" data-id="${b.id}">
+      <span class="nm">${esc(nameOf(b))}</span><span>${roleChip(b.role)}${pin(b)}</span>
+      <div class="do">${taskText(b)}<div class="job${!b.job && b.idle_reason ? " idle" : ""}">${b.job ? esc(b.job) : b.idle_reason ? "No job: " + esc(b.idle_reason) : "No job"}</div></div>
+      <div class="items">${items(b.carrying)}</div>${foodBar(b.food)}</div>`).join("")
+    : `<div class="empty">${state.bots.length ? "No bots in that role right now." : "No bots have checked in yet."}</div>`);
+}
+
+function renderDetail() {
+  const el = $("detail"), b = state.bots.find(b => b.id === selected);
+  el.hidden = !b;
+  if (!b || busy(el)) return;
+  const j = jobOf(b);
+  const opts = [`<option value="auto"${b.pinned ? "" : " selected"}>Auto (${esc(b.role)})</option>`]
+    .concat(state.roles.map(r => `<option value="${esc(r.role)}"${b.pinned && b.role === r.role ? " selected" : ""}>Pin as ${esc(r.role)}</option>`));
+  put(el, `<h2><span class="nm" style="font-size:17px">${esc(nameOf(b))}</span>${roleChip(b.role)}${pin(b)}<button class="right" data-key="close" data-act="close">Close</button></h2>
+    <div class="kv">
+      <div>Doing</div><div>${taskText(b)}</div>
+      <div>Job</div><div>${b.job ? esc(b.job) : b.idle_reason ? `<span class="warn">None: ${esc(b.idle_reason)}</span>` : "None"}${j && j.failures ? ` <span class="bad">(failed ${j.failures}× before)</span>` : ""}</div>
+      <div>Position</div><div class="num">${b.pos.map(Math.floor).join(" ")}</div>
+      <div>Food</div><div style="display:flex">${foodBar(b.food)}</div>
+      <div>In role</div><div>${fmtTime(b.role_secs)}</div>
+      <div>Carrying</div><div class="items">${items(b.carrying)}</div>
+    </div>
+    <div class="actions"><label for="pinrole" class="dim">Role</label><select id="pinrole" data-bot="${b.id}">${opts.join("")}</select><button data-key="locate" data-act="locate">Find on map</button></div>`);
+}
+
+function renderRoles() {
+  const el = $("roles"); if (busy(el)) return;
+  const p = state.priority, by = Object.fromEntries(state.roles.map(r => [r.role, r]));
+  const order = p.concat(state.roles.map(r => r.role).filter(r => !p.includes(r)));
+  put(el, order.filter(r => by[r]).map(name => {
+    const r = by[name], i = p.indexOf(name), role = esc(name);
+    const ctl = i < 0 ? `<span class="dim" style="width:auto">whoever is left</span>`
+      : `<input type="number" min="0" data-quota="${role}" value="${r.quota ?? r.desired}" aria-label="${role} target">`
+        + (r.quota != null ? `<button data-key="a${role}" data-auto="${role}" title="Let the planner decide">Auto</button>` : `<span class="dim">auto</span>`);
+    const mv = i < 0 ? "" : `<button data-key="u${role}" data-move="${i}" data-dir="-1" ${i === 0 ? "disabled" : ""} aria-label="Fill ${role} earlier">▲</button><button data-key="d${role}" data-move="${i}" data-dir="1" ${i === p.length - 1 ? "disabled" : ""} aria-label="Fill ${role} later">▼</button>`;
+    return `<div class="role"><div>${roleChip(name)} <b class="num${r.count < r.desired ? " warn" : ""}">${r.count}</b><span class="dim num"> / ${r.desired}</span>${r.pinned ? ` <span class="pinned">${r.pinned} pinned</span>` : ""}</div>
+      <div class="ctl">${ctl}</div><div class="mv">${mv}</div>${DESC[name] ? `<p>${DESC[name]}</p>` : ""}</div>`;
+  }).join(""));
+}
+
+function renderStock() {
+  $("chests").textContent = state.chests.length ? `${plural(state.chests.length, "chest")}, ${state.free_slots} slots free` : "no chests yet";
+  const groups = new Map();
+  state.stock.forEach(([n, c, g]) => { g = g || STOCK_GROUP[n] || "wood"; if (!groups.has(g)) groups.set(g, []); groups.get(g).push([n, c]); });
+  put($("stock"), [...groups].map(([g, list]) => `<div class="stockrow"><h3>${esc(g[0].toUpperCase() + g.slice(1))}</h3><div>${list.map(([n, c]) => `<span class="${c ? "" : "zero"}"><b>${n0(c)}</b>${esc(n)}</span>`).join("")}</div></div>`).join(""));
+  $("crafted").hidden = !state.crafted.length;
+  put($("craftedlist"), items(state.crafted));
+}
+
+function renderWorks() {
+  const s = state, q = s.quarry_info, parts = [];
+  if (q) {
+    const dug = Math.max(0, q.blocks - q.left - q.off_limits);
+    parts.push(`<div><h3>Quarry</h3><div class="meter"><i style="width:${q.blocks ? 100 * dug / q.blocks : 0}%;background:${MAP.quarry}"></i></div>
+      <div class="num">${n0(dug)} of ${n0(q.blocks)} blocks dug, ${n0(q.left)} left${q.off_limits ? `, ${n0(q.off_limits)} off limits` : ""}</div><div class="dim num">Tunnel ${q.arms} of ${q.arms_planned} planned</div></div>`);
+  } else parts.push(`<div class="dim">No quarry yet.</div>`);
+  if (s.ores) {
+    const by = new Map(); s.ores.forEach(o => { if (!by.has(o[3])) by.set(o[3], []); by.get(o[3]).push(o); });
+    const list = [...by].sort((a, b) => b[1].length - a[1].length);
+    parts.push(`<div class="sub"><h3>Ore found, not yet mined</h3>${list.length ? `<div class="ores">${list.map(([ore, at]) => { const ys = at.map(o => o[1]), lo = Math.min(...ys), hi = Math.max(...ys);
+      return `<button data-key="o${esc(ore)}" data-at="${Number(at[0][0])},${Number(at[0][2])}" title="Show on map">${chip(ore, oreColor(ore))} <b class="num">${at.length}</b> <span class="dim num">y ${lo === hi ? lo : lo + " to " + hi}</span></button>`; }).join("")}</div>` : `<div class="dim">None showing in the tunnels.</div>`}</div>`);
+  }
+  if ("furnace" in s) {
+    const f = s.furnace_info, slot = (name, v) => `<div><small>${name}</small>${v ? `${esc(pretty(v[0]))} <b class="num">${Number(v[1])}</b>` : `<span class="faint">empty</span>`}</div>`;
+    parts.push(`<div class="sub"><h3>Furnace ${s.furnace ? atButton(s.furnace) : ""}</h3>${!s.furnace ? `<div class="dim">Not placed yet.</div>`
+      : !f ? `<div class="dim">No bot has looked inside yet.</div>`
+      : `<div class="slots">${slot("Smelting", f.input)}${slot("Fuel", f.fuel)}${slot("Done", f.output)}</div><div class="dim">${f.busy ? esc(f.busy[0].toUpperCase() + f.busy.slice(1)) + ". " : ""}Last checked ${fmtTime(f.seen_secs)} ago.</div>`}</div>`);
+  }
+  const farm = (s.farm || []).length;
+  parts.push(`<div class="sub"><h3>Farm and forest</h3>${farm ? plural(farm, "farm block") : "No farm yet"}, ${plural(s.trees.length, "known tree")}</div>`);
+  put($("works"), parts.join(""));
+}
+
+function renderPlots() {
+  const open = state.plots.filter(p => !p.finished), done = state.plots.filter(p => p.finished);
+  const at = p => `${(p.min[0] + p.max[0]) / 2},${(p.min[1] + p.max[1]) / 2}`;
+  $("plotsum").textContent = state.plots.length ? `${done.length} of ${state.plots.length} finished` : "";
+  put($("plots"), !state.plots.length ? `<div class="empty">Nothing laid out yet.</div>` : open.map(p => {
+    const pct = p.total ? Math.floor(100 * p.done / p.total) : 0;
+    return `<button class="plot" data-key="p${p.number}" data-at="${at(p)}" title="Show on map"><span>${esc(kindName(p.kind))} #${p.number}</span><span class="dim num">${p.done} of ${p.total} blocks, ${pct}%</span><span class="meter"><i style="width:${pct}%;background:var(--build)"></i></span></button>`;
+  }).join("") + (done.length ? `<h3 style="margin:8px 0 6px">Finished</h3><div class="done">${done.map(p => `<button data-key="p${p.number}" data-at="${at(p)}" title="${p.total} blocks. Show on map">${esc(kindName(p.kind))} #${p.number}</button>`).join("")}</div>` : ""));
+}
+
+function renderJobs() {
+  const jobs = state.jobs || [], c = state.job_counts || {};
+  const names = Object.fromEntries(state.bots.map(b => [b.id, nameOf(b)]));
+  $("jobsum").textContent = (c.total || 0) > jobs.length ? `showing the first ${jobs.length} of ${c.total}` : "";
+  const btn = (v, label, n, color) => `<button data-key="j${v}" data-j="${v}" aria-pressed="${(jobFilter || "") === v}">${color ? chip(label, color) : label} <span class="dim num">${n || 0}</span></button>`;
+  put($("jobfilters"), btn("", "All", c.total) + Object.keys(STATE_COLORS).map(s => btn(s, s, c[s], STATE_COLORS[s])).join(""));
+  // Unclaimed jobs that differ only in place share a row: a house short of planks posts dozens.
+  const rows = new Map();
+  jobs.filter(j => !jobFilter || j.state === jobFilter).forEach(j => {
+    const what = j.what.replace(/ at -?\d+ -?\d+ -?\d+/, "");
+    const key = j.claimed_by != null ? "#" + j.id : [j.state, j.type, what, j.why, j.failures, j.priority].join("|");
+    const row = rows.get(key); row ? row.n++ : rows.set(key, { j, what, n: 1 });
+  });
+  put($("jobs"), rows.size ? [...rows.values()].map(({ j, what, n }) => {
+    const placed = what !== j.what;
+    return `<div class="jobrow">${chip(j.type, WORK_COLORS[j.type] || "#6fc2b8")}<span>${esc(what)}${n > 1 ? ` <b class="num">×${n}</b>` : ""}</span>
+      <span class="who">${j.failures ? `<span class="bad">failed ${j.failures}×</span>` : ""}<span class="faint num">priority ${Number(j.priority)}</span>${placed ? atButton(j.pos) : ""}${j.claimed_by != null ? `<span class="nm">${esc(names[j.claimed_by] || "#" + j.claimed_by)}</span>` : ""}<span class="st" style="--c:${STATE_COLORS[j.state] || "#fff"}">${esc(j.state)}</span></span>
+      ${j.why ? `<span class="why">${esc(j.why)}</span>` : ""}</div>`;
+  }).join("") : `<div class="empty">${jobs.length ? "No jobs in that state." : "No jobs posted yet."}</div>`);
+}
+
+const EVENT_TINT = [[/^(quarry_retired|quarry_blocked)/, "#f0b03f"], [/^(founded|town|building_finished)/, "#86c454"], [/^building/, COLORS.builder], [/^dropoff/, COLORS.hauler], [/chest/, MAP.chest], [/^ore/, "#5cebe4"], [/^furnace/, MAP.furnace], [/^quarry/, COLORS.miner], [/^farm/, COLORS.farmer]];
+function renderEvents() {
+  const events = state.events || [], runs = events.filter(e => e.type === "start").length;
+  $("eventnote").textContent = events.length ? `${plural(events.length, "event")} over ${plural(runs, "run")}, saved to disk` : "";
+  const today = new Date().toLocaleDateString();
+  const when = t => { const d = new Date(t * 1000); return d.toLocaleDateString() === today ? d.toLocaleTimeString() : d.toLocaleString(); };
+  put($("events"), events.length ? events.slice().reverse().map(e => {
+    if (e.type === "start" || e.type === "stop") return `<div class="run"><span>${esc(e.message)}${e.run ? ` with ${plural(e.run.bots, "bot")}` : ""}</span><span class="dim num">${when(e.time)}</span></div>`;
+    const tint = (EVENT_TINT.find(([re]) => re.test(e.type)) || [0, "#7d8472"])[1];
+    return `<div class="ev"><i style="background:${tint}"></i><span class="dim num">${when(e.time)}</span><span class="msg">${esc(pretty(e.message))}</span>${Array.isArray(e.at) ? atButton(e.at) : "<span></span>"}</div>`;
+  }).join("") : `<div class="empty">Nothing has happened yet. Events are kept in the colony log file across runs.</div>`);
+}
+
+// ---------- Map ----------
+const canvas = $("map"), ctx = canvas.getContext("2d");
+const cw = () => canvas.clientWidth, ch = () => canvas.clientHeight;
+const toScreen = (x, z) => [cw() / 2 + (x - view.x) * view.scale, ch() / 2 + (z - view.z) * view.scale];
+const toWorld = (px, py) => [view.x + (px - cw() / 2) / view.scale, view.z + (py - ch() / 2) / view.scale];
+
+function fitView() {
+  const s = state; if (!s) return;
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+  const add = (x, z) => { x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z); };
+  if (s.center) add(s.center[0], s.center[2]);
+  if (s.square) { add(s.square.origin[0], s.square.origin[2]); add(s.square.origin[0] + 7, s.square.origin[2] + 7); }
+  s.plots.forEach(p => { add(p.min[0], p.min[1]); add(p.max[0] + 1, p.max[1] + 1); });
+  [s.quarry, s.farm, s.chests, s.depots, s.bots.map(b => b.pos)].forEach(l => (l || []).forEach(p => add(p[0], p[2])));
+  if (x0 > x1) return;
+  const w = Math.max(cw(), 300), h = Math.max(ch(), 300);
+  view.x = (x0 + x1) / 2; view.z = (z0 + z1) / 2;
+  view.scale = Math.max(1.5, Math.min(18, Math.min((w - 90) / Math.max(x1 - x0, 20), (h - 90) / Math.max(z1 - z0, 20))));
+}
+function goTo(x, z, scale = 8) { view.x = x; view.z = z; view.scale = Math.max(view.scale, scale); draw(); }
+function zoom(k, mx = cw() / 2, my = ch() / 2) {
+  const [wx, wz] = toWorld(mx, my); view.scale = Math.max(1, Math.min(40, view.scale * k));
+  const [nx, nz] = toWorld(mx, my); view.x += wx - nx; view.z += wz - nz; draw();
+}
+
+function draw() {
+  const dpr = devicePixelRatio || 1, w = cw(), h = ch(), s = view.scale;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = MAP.ground; ctx.fillRect(0, 0, w, h);
+  if (!state) return;
+  const labels = [];
+  const cell = (x, z, fill, edge, min = 1.5) => {
+    const [px, py] = toScreen(x, z), d = Math.max(s, min); ctx.fillStyle = fill; ctx.fillRect(px, py, d + .3, d + .3);
+    if (edge) { ctx.strokeStyle = edge; ctx.lineWidth = 1; ctx.strokeRect(px + .5, py + .5, d - 1, d - 1); }
+  };
+  const middle = pts => [pts.reduce((a, p) => a + p[0], 0) / pts.length + .5, pts.reduce((a, p) => a + p[2], 0) / pts.length + .5];
+
+  // chunk grid
+  const [wx0, wz0] = toWorld(0, 0), [wx1, wz1] = toWorld(w, h);
+  ctx.strokeStyle = MAP.grid; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.floor(wx0 / 16) * 16; x <= wx1; x += 16) { const px = Math.round(toScreen(x, 0)[0]) + .5; ctx.moveTo(px, 0); ctx.lineTo(px, h); }
+  for (let z = Math.floor(wz0 / 16) * 16; z <= wz1; z += 16) { const py = Math.round(toScreen(0, z)[1]) + .5; ctx.moveTo(0, py); ctx.lineTo(w, py); }
+  ctx.stroke();
+
+  const farm = state.farm || [], quarry = state.quarry || [], sq = state.square;
+  farm.forEach(p => cell(p[0], p[2], MAP.farm));
+  (state.old_quarries || []).forEach(p => cell(p[0], p[1], MAP.oldQuarry));
+  quarry.forEach(p => cell(p[0], p[2], MAP.quarry));
+  state.trees.forEach(p => { const [px, py] = toScreen(p[0] + .5, p[2] + .5), r = Math.max(3, s * 1.1); ctx.fillStyle = MAP.tree; ctx.fillRect(px - r, py - r, 2 * r, 2 * r); });
+
+  if (sq) {
+    const o = sq.origin, [x0, y0] = toScreen(o[0], o[2]);
+    ctx.fillStyle = "rgba(165,220,120,.13)"; ctx.fillRect(x0, y0, 7 * s, 7 * s);
+    ctx.strokeStyle = MAP.square; ctx.lineWidth = 1.5; ctx.strokeRect(x0, y0, 7 * s, 7 * s);
+    labels.push(["Town square", o[0] + 3.5, o[2] + 7, MAP.square, 12]);
+  }
+  state.plots.slice().sort((a, b) => a.finished - b.finished).forEach(p => {
+    const [x0, y0] = toScreen(p.min[0], p.min[1]), [x1, y1] = toScreen(p.max[0] + 1, p.max[1] + 1), bw = x1 - x0, bh = y1 - y0;
+    const fence = p.kind === "FarmFence";
+    ctx.strokeStyle = MAP.plot; ctx.lineWidth = 1.5;
+    if (!fence) {
+      const part = p.finished ? 1 : p.total ? p.done / p.total : 0;
+      ctx.fillStyle = "rgba(238,149,82,.15)"; ctx.fillRect(x0, y0, bw, bh);
+      ctx.fillStyle = "rgba(196,112,58,.8)"; ctx.fillRect(x0, y1 - bh * part, bw, bh * part);
+    }
+    ctx.setLineDash(p.finished ? [] : [5, 4]); ctx.strokeRect(x0, y0, bw, bh); ctx.setLineDash([]);
+    if (!fence) labels.push([`${kindName(p.kind)} ${p.number}${p.finished ? "" : ` ${p.total ? Math.floor(100 * p.done / p.total) : 0}%`}`, (p.min[0] + p.max[0] + 1) / 2, (p.min[1] + p.max[1] + 1) / 2, "#ffe0c6", 0, String(p.number)]);
+  });
+  if (farm.length) labels.push(["Farm", ...middle(farm), "#ffe28a", 0]);
+  if (quarry.length) labels.push(["Quarry", ...middle(quarry), "#e4e9ee", 0]);
+  state.chests.forEach(p => cell(p[0], p[2], MAP.chest, "#5a4512", 4));
+  state.depots.forEach(p => { const [px, py] = toScreen(p[0] + .5, p[2] + .5), r = Math.max(4, s * .6); ctx.fillStyle = MAP.depot; ctx.beginPath(); ctx.moveTo(px, py - r); ctx.lineTo(px + r, py); ctx.lineTo(px, py + r); ctx.lineTo(px - r, py); ctx.fill(); });
+  if (sq) cell(sq.table[0], sq.table[2], MAP.table, "#fff", 4);
+  if (state.furnace) cell(state.furnace[0], state.furnace[2], MAP.furnace, "#fff", 4);
+  (state.ores || []).forEach(p => cell(p[0], p[2], oreColor(p[3]), "#11140e", 5));
+
+  // trails, and a line from the selected bot to its job
+  ctx.lineWidth = 1.5; ctx.lineJoin = "round";
+  state.bots.forEach(b => {
+    const t = trails.get(b.id); if (!t || t.length < 2) return;
+    ctx.strokeStyle = roleColor(b.role) + (selected === b.id ? "cc" : "44"); ctx.beginPath();
+    t.forEach(([x, z], i) => { const [px, py] = toScreen(x, z); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.stroke();
+  });
+  const chosen = state.bots.find(b => b.id === selected), job = chosen && jobOf(chosen);
+  if (job && / at -?\d/.test(job.what)) {
+    const [ax, ay] = toScreen(chosen.pos[0], chosen.pos[2]), [bx, by] = toScreen(job.pos[0] + .5, job.pos[2] + .5);
+    ctx.strokeStyle = "#fff"; ctx.setLineDash([3, 4]); ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke(); ctx.setLineDash([]);
+    ctx.strokeRect(bx - 6, by - 6, 12, 12);
+  }
+
+  // labels: the first to claim a spot keeps it; crowded buildings fall back to their number
+  const taken = [];
+  ctx.font = "600 11.5px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  const place = (text, px, py, color) => {
+    const tw = ctx.measureText(text).width + 8, box = [px - tw / 2, py - 8, px + tw / 2, py + 8];
+    if (taken.some(t => box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1])) return false;
+    taken.push(box); ctx.fillStyle = "rgba(17,20,14,.72)"; ctx.fillRect(box[0], box[1], tw, 16); ctx.fillStyle = color; ctx.fillText(text, px, py + .5); return true;
+  };
+  if (s >= 1.8) labels.forEach(([text, x, z, color, dy, short]) => { const [px, py] = toScreen(x, z); place(text, px, py + dy, color) || (short && place(short, px, py + dy, color)); });
+  ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
+
+  state.bots.slice().sort((a, b) => (a.id === selected) - (b.id === selected)).forEach(b => {
+    const [px, py] = toScreen(b.pos[0], b.pos[2]), sel = selected === b.id, r = sel ? 8 : 5.5;
+    ctx.fillStyle = roleColor(b.role); ctx.beginPath(); ctx.arc(px, py, r, 0, 7); ctx.fill();
+    ctx.lineWidth = sel ? 3 : 1.5; ctx.strokeStyle = sel ? "#fff" : "#11140e"; ctx.stroke();
+    if (sel || s >= 9) { ctx.font = "600 12px ui-monospace, monospace"; ctx.strokeStyle = "#11140e"; ctx.lineWidth = 3; ctx.strokeText(nameOf(b), px + r + 5, py + 4); ctx.fillStyle = "#fff"; ctx.fillText(nameOf(b), px + r + 5, py + 4); }
+  });
+
+  // scale bar
+  const len = [1, 2, 5, 10, 20, 50, 100, 200].find(v => v >= 80 / s) || 200, bw = len * s;
+  ctx.font = "12px system-ui, sans-serif"; ctx.fillStyle = "rgba(17,20,14,.8)"; ctx.fillRect(10, h - 32, bw + 82, 22);
+  ctx.fillStyle = "#edeee6"; ctx.fillRect(18, h - 22, bw, 3); ctx.fillText(`${len} blocks`, 26 + bw, h - 17);
+}
+
+function botAt(mx, my) {
+  let best = null, bd = 13;
+  state.bots.forEach(b => { const [px, py] = toScreen(b.pos[0], b.pos[2]), d = Math.hypot(px - mx, py - my); if (d < bd) { best = b; bd = d; } });
+  return best;
+}
+function thingAt(wx, wz) {
+  const bx = Math.floor(wx), bz = Math.floor(wz), s = state, slack = Math.max(.7, 4 / view.scale);
+  const on = p => p && p[0] === bx && p[2] === bz, near = p => p && Math.abs(p[0] + .5 - wx) < slack && Math.abs(p[2] + .5 - wz) < slack;
+  const ores = (s.ores || []).filter(near);
+  if (ores.length) return ores.slice(0, 6).map(o => `${o[3][0].toUpperCase() + o[3].slice(1)} ore at y ${o[1]}`).join(", ");
+  if (on(s.furnace)) return "Furnace";
+  if (s.square && on(s.square.table)) return "Crafting table";
+  if (s.chests.some(on)) return "Stockpile chest";
+  if (s.depots.some(near)) return "Drop-off chest";
+  if ((s.farm || []).some(on)) return "Farm field";
+  const plot = s.plots.find(p => bx >= p.min[0] && bx <= p.max[0] && bz >= p.min[1] && bz <= p.max[1]);
+  if (plot) return `${kindName(plot.kind)} #${plot.number}, ${plot.finished ? "finished" : `${plot.done} of ${plot.total} blocks`}`;
+  if (s.square && bx >= s.square.origin[0] && bx < s.square.origin[0] + 7 && bz >= s.square.origin[2] && bz < s.square.origin[2] + 7) return "Town square";
+  const dug = (s.quarry || []).filter(on).map(p => p[1]);
+  if (dug.length) return `Quarry, y ${Math.min(...dug)} to ${Math.max(...dug)}`;
+  if ((s.old_quarries || []).some(p => p[0] === bx && p[1] === bz)) return "Old quarry, shut down";
+  return s.trees.some(near) ? "Tree" : null;
+}
+
+let drag = null;
+const local = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+const hideTip = () => { $("tip").style.display = "none"; };
+canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); drag = { x: e.clientX, y: e.clientY, vx: view.x, vz: view.z, moved: false }; });
+canvas.addEventListener("pointermove", e => {
+  if (!state) return;
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) { drag.moved = true; canvas.classList.add("grabbing"); }
+    if (drag.moved) { view.x = drag.vx - dx / view.scale; view.z = drag.vz - dy / view.scale; hideTip(); draw(); }
+    return;
+  }
+  const [mx, my] = local(e), [wx, wz] = toWorld(mx, my), b = botAt(mx, my), tip = $("tip");
+  $("readout").textContent = `x ${Math.floor(wx)}  z ${Math.floor(wz)}`;
+  canvas.classList.toggle("over", !!b);
+  const thing = b ? null : thingAt(wx, wz);
+  if (!b && !thing) return hideTip();
+  tip.innerHTML = b ? `<b>${esc(nameOf(b))}</b> ${roleChip(b.role)}<div>${taskText(b)}</div><div class="dim num">Food ${b.food}/20, at ${b.pos.map(Math.floor).join(" ")}</div>` : esc(thing);
+  tip.style.display = "block";
+  tip.style.left = Math.max(4, Math.min(mx + 14, cw() - tip.offsetWidth - 6)) + "px";
+  tip.style.top = Math.max(4, Math.min(my + 14, ch() - tip.offsetHeight - 6)) + "px";
+});
+canvas.addEventListener("pointerup", e => {
+  if (drag && !drag.moved && state) { const b = botAt(...local(e)); selected = b ? b.id : null; render(); }
+  drag = null; canvas.classList.remove("grabbing");
+});
+canvas.addEventListener("pointercancel", () => { drag = null; canvas.classList.remove("grabbing"); });
+canvas.addEventListener("pointerleave", () => { hideTip(); $("readout").textContent = "x – z –"; });
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom(e.deltaY < 0 ? 1.18 : 1 / 1.18, ...local(e)); }, { passive: false });
+addEventListener("resize", draw);
+$("b-in").onclick = () => zoom(1.5);
+$("b-out").onclick = () => zoom(1 / 1.5);
+$("b-fit").onclick = () => { fitView(); draw(); };
+$("b-town").onclick = () => { if (state && state.center) goTo(state.center[0], state.center[2]); };
+
+$("legend").innerHTML = [
+  [MAP.square, "Town square"], [MAP.plot, "Building (fills as it's built)"], [MAP.chest, "Stockpile chest"], [MAP.depot, "Drop-off chest", "clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)"],
+  [MAP.table, "Crafting table"], [MAP.furnace, "Furnace"], [MAP.farm, "Farm"], [MAP.tree, "Tree"], [MAP.quarry, "Quarry"], [MAP.oldQuarry, "Old quarry"],
+  ["conic-gradient(#e0b497 25%,#5cebe4 0 50%,#ff4433 0 75%,#ffdc4a 0)", "Ore, by its colour"], ["#edeee6", "Bot, in its role's colour", "border-radius:50%"],
+].map(([c, t, css = ""]) => `<span><i class="sw" style="background:${c};${css}"></i>${t}</span>`).join("");
+
+// ---------- Controls ----------
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-at]"); if (!b) return;
+  goTo(...b.dataset.at.split(",").map(v => Number(v) + .5));
+  $("mapwrap").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+});
+$("filters").addEventListener("click", e => { const c = e.target.closest("[data-f]"); if (c) { roleFilter = c.dataset.f || null; renderFilters(); renderBots(); } });
+$("filters").addEventListener("change", e => { sortBy = e.target.value; e.target.blur(); renderFilters(); renderBots(); });
+$("jobfilters").addEventListener("click", e => { const c = e.target.closest("[data-j]"); if (c) { jobFilter = c.dataset.j || null; renderJobs(); } });
+const pick = e => { const row = e.target.closest("[data-id]"); if (row) { const id = Number(row.dataset.id); selected = selected === id ? null : id; render(); } };
+$("bots").addEventListener("click", pick);
+$("bots").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(e); } });
+$("detail").addEventListener("change", e => {
+  const id = e.target.dataset.bot; if (!id) return;
+  const role = e.target.value === "auto" ? null : e.target.value;
+  e.target.blur(); $("detail").shown = null; post(`/api/bots/${id}/role`, { role });
+});
+$("detail").addEventListener("click", e => {
+  const a = e.target.dataset.act, b = state.bots.find(b => b.id === selected);
+  if (a === "close") { selected = null; render(); }
+  else if (a === "locate" && b) { goTo(b.pos[0], b.pos[2], 9); $("mapwrap").scrollIntoView({ block: "center" }); }
+});
+addEventListener("keydown", e => { if (e.key === "Escape" && selected !== null) { selected = null; render(); } });
+$("roles").addEventListener("change", e => {
+  const role = e.target.dataset.quota; if (!role) return;
+  const n = Number(e.target.value), ok = e.target.value !== "" && Number.isInteger(n) && n >= 0;
+  e.target.blur(); $("roles").shown = null;
+  if (ok) post("/api/quota", { role, count: n }); else { toast("Target must be a whole number, 0 or more"); renderRoles(); }
+});
+$("roles").addEventListener("click", e => {
+  const { auto, move, dir } = e.target.dataset;
+  if (auto) post("/api/quota", { role: auto, count: null });
+  if (move === undefined) return;
+  const order = state.priority.slice(), i = Number(move), j = i + Number(dir);
+  [order[i], order[j]] = [order[j], order[i]]; post("/api/priority", { order });
+});
+
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

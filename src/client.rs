@@ -11,7 +11,7 @@ use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CChunkBatchEnd, CChunkData, CCombatDeath, CEntityStatus, CEntityVelocity, CKeepAlive, CLogin,
     CMultiBlockUpdate, CPlayDisconnect, CPlayerPosition, CPlayerSpawnPosition, CRespawn, CSetContainerContent,
     CCloseContainer, COpenScreen, CSetContainerSlot, CSetHealth, CSetPlayerInventory,
-    CSetSelectedSlot, CSoundEffect, CUnloadChunk,
+    CSetSelectedSlot, CUnloadChunk,
 };
 use pumpkin_protocol::codec::item_stack_seralizer::OptionalItemStackHash;
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
@@ -32,7 +32,6 @@ use pumpkin_protocol::{
     ClientPacket, CompressionLevel, CompressionThreshold, ConnectionState, PacketDecodeError,
     RawPacket, ServerPacket,
 };
-use pumpkin_data::sound::Sound;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -59,29 +58,6 @@ use crate::agent::{Action, Agent, ClickMode, Senses};
 use crate::inventory::Inventory;
 use crate::world::{self, World};
 use crate::{Args, Behavior};
-
-/// How far from the bot a bobber's splash still counts as its own. Casts land a few blocks out.
-const BITE_RANGE: f64 = 12.0;
-
-/// Reads a play sound packet (1.19.3 and later): the sound's registry id and where it played,
-/// in blocks. The wire gives a registry id plus one, or zero then the sound's name inline.
-pub fn parse_sound(mut bytes: &[u8]) -> Option<(u16, (f64, f64, f64))> {
-    let tag = bytes.get_var_int().ok()?.0;
-    let sound = if tag > 0 {
-        u16::try_from(tag - 1).ok()?
-    } else {
-        let name = bytes.get_str().ok()?;
-        // An optional fixed range follows the name.
-        if bytes.get_bool().ok()? {
-            bytes.get_f32_be().ok()?;
-        }
-        let id = Sound::from_name(name.strip_prefix("minecraft:").unwrap_or(&name))?;
-        id as u16
-    };
-    bytes.get_var_int().ok()?;
-    let mut coord = || Some(f64::from(bytes.get_i32_be().ok()?) / 8.0);
-    Some((sound, (coord()?, coord()?, coord()?)))
-}
 
 static VERSION: OnceLock<JavaMinecraftVersion> = OnceLock::new();
 
@@ -178,8 +154,6 @@ pub struct Client {
     current_z: AtomicCell<f64>,
     on_ground: AtomicBool,
     horizontal_collision: AtomicBool,
-    /// A fishing bobber splashed near us; the agent clears it by reading it.
-    bite: AtomicBool,
     world: Arc<World>,
 
     velocity_x: AtomicCell<f64>,
@@ -218,6 +192,8 @@ pub struct Client {
     pub inventory: std::sync::Mutex<Inventory>,
     /// The colony brain, in colony mode.
     agent: std::sync::Mutex<Option<Agent>>,
+    /// The in-game username we joined with.
+    name: std::sync::Mutex<String>,
     /// Block change sequence number for digging and placing.
     sequence: AtomicI32,
 }
@@ -265,7 +241,6 @@ impl Client {
             current_z: AtomicCell::new(0.0),
             on_ground: AtomicBool::new(true),
             horizontal_collision: AtomicBool::new(false),
-            bite: AtomicBool::new(false),
             world,
 
             velocity_x: AtomicCell::new(0.0),
@@ -291,6 +266,7 @@ impl Client {
             held_chunks: std::sync::Mutex::new(HashSet::new()),
             inventory: std::sync::Mutex::new(Inventory::default()),
             agent: std::sync::Mutex::new(None),
+            name: std::sync::Mutex::new(String::new()),
             sequence: AtomicI32::new(0),
         }
     }
@@ -345,10 +321,15 @@ impl Client {
                 match packet_result {
                     Ok(packet) => Some(packet),
                     Err(err) => {
-                        if !matches!(err, PacketDecodeError::ConnectionClosed) {
-                            log::warn!("Failed to decode packet from server: {err}");
-                            self.close().await;
+                        if matches!(err, PacketDecodeError::ConnectionClosed) {
+                            // Without a kick message: the server timed us out, or went away.
+                            if !self.closed.load(Ordering::Relaxed) {
+                                log::error!("{} lost its connection: the server closed it without a reason", self.bot_name());
+                            }
+                        } else {
+                            log::warn!("{} failed to decode a packet from the server: {err}", self.bot_name());
                         }
+                        self.close().await;
                         None
                     }
                 }
@@ -506,10 +487,16 @@ impl Client {
         let in_water = self
             .world
             .is_liquid(x.floor() as i32, (y + 0.4).floor() as i32, z.floor() as i32);
+        let started = std::time::Instant::now();
         let actions = {
             let inventory = self.inventory.lock().unwrap().clone();
             let mut agent = self.agent.lock().unwrap();
-            agent.get_or_insert_with(Agent::new).tick(&Senses {
+            agent
+                .get_or_insert_with(|| {
+                    let name = self.name.lock().unwrap().clone();
+                    if name.is_empty() { Agent::new() } else { Agent::named(name) }
+                })
+                .tick(&Senses {
                 world: &self.world,
                 pos: (x, y, z),
                 on_ground,
@@ -517,10 +504,14 @@ impl Client {
                 horizontal_collision: self.horizontal_collision.load(Ordering::Relaxed),
                 inventory: &inventory,
                 food: self.food.load(Ordering::Relaxed),
-                bite: self.bite.swap(false, Ordering::Relaxed),
             })
         };
 
+        let took = started.elapsed();
+        if took > SLOW_TICK {
+            let task = self.agent.lock().unwrap().as_ref().map(|a| format!("{:?}", a.task)).unwrap_or_default();
+            log::warn!("{}'s tick took {} ms ({task}); ticks this slow hold up the others' keep-alives", self.bot_name(), took.as_millis());
+        }
         let jump_cooldown = self.jump_cooldown.load(Ordering::Relaxed);
         if jump_cooldown > 0 {
             self.jump_cooldown.store(jump_cooldown - 1, Ordering::Relaxed);
@@ -948,6 +939,7 @@ impl Client {
     }
 
     pub async fn join_server(&self, address: SocketAddr, name: String) {
+        self.name.lock().unwrap().clone_from(&name);
         self.send_packet(&SHandShake {
             protocol_version: VarInt(version().protocol_version()),
             server_address: address.ip().to_string().into_boxed_str(),
@@ -1038,7 +1030,7 @@ impl Client {
                 }
             }
             id if id == CLoginDisconnect::to_id(version()) => {
-                log::error!("Kicking in Login State");
+                self.kicked("login", &packet.payload);
                 self.close().await;
             }
             id if id == CLoginSuccess::to_id(version()) => {
@@ -1058,7 +1050,7 @@ impl Client {
         let mut bytebuf = &packet.payload[..];
         match packet.id {
             id if id == CConfigDisconnect::to_id(version()) => {
-                log::error!("Kicking in Config State");
+                self.kicked("config", &packet.payload);
                 self.close().await;
             }
             id if id == CKnownPacks::to_id(version()) => {
@@ -1157,17 +1149,6 @@ impl Client {
                     self.respawn().await;
                 }
             }
-            id if id == CSoundEffect::to_id(version()) => {
-                // The server plays the splash at the bobber when a fish bites.
-                if let Some((sound, (sx, sy, sz))) = parse_sound(bytebuf)
-                    && sound == Sound::EntityFishingBobberSplash as u16
-                {
-                    let (x, y, z) = (self.current_x.load(), self.current_y.load(), self.current_z.load());
-                    if (sx - x).hypot(sz - z) <= BITE_RANGE && (sy - y).abs() <= BITE_RANGE {
-                        self.bite.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
             id if id == CSetHealth::to_id(version()) => {
                 let health = bytebuf.get_f32()?;
                 let food = bytebuf.get_var_int()?.0;
@@ -1245,7 +1226,7 @@ impl Client {
                 self.world.read_section_update(&mut bytebuf)?;
             }
             id if id == CPlayDisconnect::to_id(version()) => {
-                log::error!("Kicking in Play State");
+                self.kicked("play", &packet.payload);
                 self.close().await;
             }
             _ => {}
@@ -1286,6 +1267,18 @@ impl Client {
         }
     }
 
+    fn bot_name(&self) -> String {
+        let name = self.name.lock().unwrap();
+        if name.is_empty() { "A bot".to_string() } else { name.clone() }
+    }
+
+    /// Logs why the server kicked this bot. The reason is a text component (NBT in play,
+    /// JSON before); its readable runs of text are enough to tell a timeout from a kick.
+    fn kicked(&self, state: &str, payload: &[u8]) {
+        let reason = readable_text(payload);
+        log::error!("{} was kicked by the server ({state}): {reason}", self.bot_name());
+    }
+
     pub async fn close(&self) {
         self.close_interrupt.notify_waiters();
         self.closed
@@ -1300,39 +1293,26 @@ impl Client {
     }
 }
 
+/// A bot's tick taking longer than this blocks a runtime thread long enough to matter: the
+/// whole tick is 50 ms, and other bots' packets wait meanwhile.
+const SLOW_TICK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The runs of readable text in a packet: what a person would see of a kick message.
+fn readable_text(payload: &[u8]) -> String {
+    let text = String::from_utf8_lossy(payload);
+    let runs: Vec<&str> = text
+        .split(|c: char| c.is_control() || c == '\u{fffd}')
+        .map(str::trim)
+        .filter(|run| run.chars().filter(|c| c.is_alphanumeric()).count() >= 3)
+        .filter(|run| !["text", "translate", "with", "extra", "color", "fallback"].contains(run))
+        .collect();
+    if runs.is_empty() { "no reason given".to_string() } else { runs.join(" ") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
-
-    fn sound_packet(tag: i32, name: Option<&str>, position: (i32, i32, i32)) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.write_var_int(&VarInt(tag)).unwrap();
-        if let Some(name) = name {
-            bytes.write_string(name).unwrap();
-            // No fixed range.
-            bytes.push(0);
-        }
-        bytes.write_var_int(&VarInt(7)).unwrap();
-        for v in [position.0, position.1, position.2] {
-            bytes.extend(v.to_be_bytes());
-        }
-        bytes.extend(1.0f32.to_be_bytes());
-        bytes.extend(1.0f32.to_be_bytes());
-        bytes.extend(42i64.to_be_bytes());
-        bytes
-    }
-
-    #[test]
-    fn parses_sound_by_registry_id_and_by_name() {
-        let splash = Sound::EntityFishingBobberSplash as u16;
-        let by_id = sound_packet(i32::from(splash) + 1, None, (80, -16, 12));
-        assert_eq!(parse_sound(&by_id), Some((splash, (10.0, -2.0, 1.5))));
-        let by_name = sound_packet(0, Some("minecraft:entity.fishing_bobber.splash"), (8, 16, 24));
-        assert_eq!(parse_sound(&by_name), Some((splash, (1.0, 2.0, 3.0))));
-        assert_eq!(parse_sound(&by_id[..3]), None);
-        assert_eq!(parse_sound(&sound_packet(0, Some("minecraft:no.such"), (0, 0, 0))), None);
-    }
 
     #[test]
     fn test_lp_vector_3d_round_trip() {
@@ -2473,5 +2453,86 @@ mod tests {
 
         client.close().await;
         let _ = proc_handle.await;
+    }
+
+    /// A farmer over a mock server: takes the hoe in hand, tills the soil from beside it, sees
+    /// the server's block update, then takes the seeds and plants the farmland. This is the
+    /// packet order Pumpkin needs: the held item is read from the selected hotbar slot when
+    /// `SUseItemOn` arrives, so the slot change must come first.
+    #[tokio::test]
+    async fn a_farmer_sends_hoe_then_seeds_packets() {
+        use crate::agent::Task;
+        use crate::colony::FarmJob;
+        use crate::inventory::Stack;
+        use pumpkin_data::Block;
+        use pumpkin_data::item::Item;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let world = Arc::new(world::flat_test_world());
+        let client = Arc::new(Client::with_world(connect.await.unwrap(), world.clone()));
+        client.connection_state.store(ConnectionState::Play);
+        let (server_reader, server_writer) = server_stream.into_split();
+        let mut server_decoder = TCPNetworkDecoder::new(BufReader::new(server_reader));
+        let mut server_encoder = TCPNetworkEncoder::new(BufWriter::new(server_writer));
+
+        let soil = (-10, 63, 0);
+        world.set_block(soil.0, soil.1, soil.2, Block::GRASS_BLOCK.default_state.id.as_u16());
+        client.current_x.store(-10.5);
+        client.current_y.store(64.0);
+        client.current_z.store(0.5);
+        {
+            let mut inventory = client.inventory.lock().unwrap();
+            inventory.set_hotbar(1, Stack { item: Item::STONE_HOE.id, count: 1 });
+            inventory.set_hotbar(2, Stack { item: Item::WHEAT_SEEDS.id, count: 4 });
+        }
+        let farm = |job| Task::Farm { job, dig: None, wait: 0, attempts: 0 };
+        *client.agent.lock().unwrap() = Some(Agent::at_work(farm(FarmJob::Till(soil))));
+
+        // The packets the bot sends, by kind, up to and including its use of an item on a block.
+        async fn until_use(decoder: &mut TCPNetworkDecoder<BufReader<tokio::net::tcp::OwnedReadHalf>>) -> (Vec<i16>, SUseItemOn) {
+            let mut slots = Vec::new();
+            loop {
+                let packet = tokio::time::timeout(std::time::Duration::from_secs(5), decoder.get_raw_packet()).await.unwrap().unwrap();
+                let mut payload = &packet.payload[..];
+                if packet.id == SSetHeldItem::to_id(version()) {
+                    slots.push(SSetHeldItem::read(&mut payload, &version()).unwrap().slot);
+                } else if packet.id == SUseItemOn::to_id(version()) {
+                    return (slots, SUseItemOn::read(&mut payload, &version()).unwrap());
+                }
+            }
+        }
+        for _ in 0..3 {
+            client.tick_colony().await;
+        }
+        let (slots, till) = until_use(&mut server_decoder).await;
+        assert_eq!(slots, [1], "the hoe goes in hand first");
+        assert_eq!((till.position.0.x, till.position.0.y, till.position.0.z), soil);
+        assert_eq!(till.face.0, 1, "the hoe is used on the top face");
+        assert_eq!(till.hand.0, 0);
+
+        // The server tills it and says so.
+        let update = CBlockUpdate::new(
+            BlockPos::new(soil.0, soil.1, soil.2),
+            VarInt(i32::from(Block::FARMLAND.default_state.id.as_u16())),
+        );
+        let mut buf = Vec::new();
+        Client::write_packet(&update, &mut buf).unwrap();
+        server_encoder.write_packet(buf.into()).await.unwrap();
+        server_encoder.flush().await.unwrap();
+        assert!(client.process_packets().await);
+        assert!(crate::colony::is_farmland(world.block(soil.0, soil.1, soil.2)));
+
+        client.agent.lock().unwrap().as_mut().unwrap().task = farm(FarmJob::Plant(soil));
+        for _ in 0..3 {
+            client.tick_colony().await;
+        }
+        let (slots, plant) = until_use(&mut server_decoder).await;
+        assert_eq!(slots, [2], "then the seeds");
+        assert_eq!((plant.position.0.x, plant.position.0.y, plant.position.0.z), soil);
+        assert_eq!(plant.face.0, 1);
+        assert!(plant.sequence.0 > till.sequence.0);
     }
 }

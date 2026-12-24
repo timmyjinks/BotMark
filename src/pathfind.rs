@@ -14,6 +14,9 @@ const MAX_DROP: i32 = 3;
 /// Swimming is slow and climbing out is hard, so paths go round water when they can.
 const SWIM_COST: f32 = 12.0;
 const JUMP_COST: f32 = 0.5;
+/// Leaves in the way are broken and walked through, as a player would under a low canopy.
+/// Each one costs this much walking, so open ground is still taken when there is any.
+const LEAF_COST: f32 = 3.0;
 /// How far a search that got no closer to its target must have reached to be worth following.
 const MIN_ESCAPE_DISTANCE: f32 = 6.0;
 
@@ -57,6 +60,16 @@ pub fn is_door(state: u16) -> bool {
             .contains(&BlockStateId::new_or_air(state).to_block().id.as_u16())
 }
 
+/// A wooden door that's shut, and so in the way until someone opens it.
+pub fn is_closed_door(state: u16) -> bool {
+    use pumpkin_data::block_properties::OakDoorLikeProperties;
+    if !is_door(state) {
+        return false;
+    }
+    let id = BlockStateId::new_or_air(state);
+    !OakDoorLikeProperties::from_state_id(id).open
+}
+
 /// Feet can be in blocks no taller than a slab, which the physics steps onto.
 fn feet_passable(state: u16) -> bool {
     is_door(state) || !is_hazard(state) && top_of_collision(state).is_none_or(|top| top <= 0.5)
@@ -82,6 +95,25 @@ pub fn can_stand(view: &WorldView, pos: Pos) -> bool {
         return false;
     }
     is_water(feet) || supports(view.block(x, y - 1, z))
+}
+
+/// How many leaves fill the feet and head of `pos`, if breaking them would leave a dry place
+/// to stand; 0 if there are none, or if anything else is in the way.
+pub fn leaves_in_the_way(view: &WorldView, (x, y, z): Pos) -> u32 {
+    if !view.is_chunk_loaded(x, z) || !supports(view.block(x, y - 1, z)) {
+        return 0;
+    }
+    let (feet, head) = (view.block(x, y, z), view.block(x, y + 1, z));
+    if is_water(feet) {
+        return 0;
+    }
+    let leaf = |state: u16, open: fn(u16) -> bool| {
+        if world::is_leaves(state) { Some(1) } else if open(state) { Some(0) } else { None }
+    };
+    match (leaf(feet, feet_passable), leaf(head, head_passable)) {
+        (Some(a), Some(b)) => a + b,
+        _ => 0,
+    }
 }
 
 fn passable(view: &WorldView, (x, y, z): Pos) -> bool {
@@ -160,6 +192,14 @@ fn neighbors(view: &WorldView, from: Pos, out: &mut Vec<(Pos, f32)>) {
         if can_stand(view, level) {
             out.push((level, base + water_cost(level)));
             continue;
+        }
+        // Straight on through leaves at feet or head height, breaking them on the way.
+        if !diagonal && !swimming {
+            let leaves = leaves_in_the_way(view, level);
+            if leaves > 0 {
+                out.push((level, base + LEAF_COST * leaves as f32));
+                continue;
+            }
         }
 
         // Jump up a block, which needs room above our head.
@@ -298,6 +338,20 @@ pub fn is_support(state: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_shut_door_from_an_open_one() {
+        use pumpkin_data::block_properties::OakDoorLikeProperties;
+        let door = &Block::OAK_DOOR;
+        let mut props = OakDoorLikeProperties::default(door);
+        props.open = false;
+        let shut = props.to_state_id(door).as_u16();
+        props.open = true;
+        let open = props.to_state_id(door).as_u16();
+        assert!(is_closed_door(shut));
+        assert!(!is_closed_door(open));
+        assert!(!is_closed_door(AIR));
+    }
     use crate::world::{World, flat_test_world};
 
     const STONE: u16 = 1;
@@ -382,5 +436,37 @@ mod tests {
         assert!(!found.complete);
         let end = *found.nodes.last().unwrap();
         assert!(heuristic((2, 64, 0), end) >= MIN_ESCAPE_DISTANCE);
+    }
+
+    #[test]
+    fn walks_in_under_a_low_canopy_through_the_leaves() {
+        let world = flat_test_world();
+        let leaves = Block::OAK_LEAVES.default_state.id.as_u16();
+        // A trunk at (10, 64, 0) with leaves at head height all round it, and some at feet
+        // height too: there is no way to the trunk but through them.
+        world.set_block(10, 64, 0, Block::OAK_LOG.default_state.id.as_u16());
+        for x in 7..=13 {
+            for z in -3..=3 {
+                if (x, z) != (10, 0) {
+                    world.set_block(x, 65, z, leaves);
+                }
+            }
+        }
+        world.set_block(9, 64, 0, leaves);
+        let view = world.view();
+        assert_eq!(leaves_in_the_way(&view, (9, 64, 0)), 2);
+        assert_eq!(leaves_in_the_way(&view, (8, 64, 0)), 1);
+        assert_eq!(leaves_in_the_way(&view, (2, 64, 0)), 0);
+        let found = find_path(&view, (2, 64, 0), (10, 64, 0), 4000, |pos| pos == (9, 64, 0)).expect("a way in");
+        assert!(found.complete);
+        // Open ground is still preferred: with a gap in the canopy, the path uses it.
+        drop(view);
+        for x in 7..=9 {
+            world.set_block(x, 65, 0, 0);
+        }
+        world.set_block(9, 64, 0, 0);
+        let view = world.view();
+        let found = find_path(&view, (2, 64, 0), (10, 64, 0), 4000, |pos| pos == (9, 64, 0)).unwrap();
+        assert!(found.nodes.iter().all(|&p| leaves_in_the_way(&view, p) == 0), "{:?}", found.nodes);
     }
 }

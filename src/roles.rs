@@ -1,29 +1,42 @@
-//! What each colony role chooses to do next. Every bot first looks after itself (gets out of
-//! water, eats, drops junk, takes its loot to the stockpile, fetches its tool), then works its
-//! job, and lends a hand felling trees when its job has nothing to do.
-
-use std::sync::Mutex;
+//! What a colony bot does next. First come the reflexes every bot has whatever its role (in
+//! `agent`: getting out of water, eating, opening doors and so on). Then it carries on with the
+//! job it holds from the colony's job board, and when it has none it takes the best one its
+//! role ranks highest (see `jobs`). Each job is worked a step at a time: fetch the tool, fetch
+//! the materials, then do it.
 
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockStateId};
 
-use crate::agent::{Action, Agent, ClickMode, Errand, FishStage, HUNGRY, Senses, Stage, Task, material_of};
-use crate::colony::{Colony, Demand, Role};
+use crate::agent::{Agent, Errand, FurnaceLoad, Senses, Stage, Task, material_of};
+use crate::colony::{Colony, FarmJob, Role, StepKind, is_any_air};
 use crate::inventory::Inventory;
-use crate::pathfind::{can_stand, is_water};
-use crate::recipes::{self, Ingredient, Material, Recipe};
+use crate::jobs::{self, JobKind, WorkType};
+use crate::pathfind::{can_stand, is_open, is_water};
+use crate::recipes::{self, Head, Ingredient, Material, Recipe};
 
 /// Lumberjacks take their logs home at this many.
-const LOAD: u32 = 48;
+const LOAD: u32 = 24;
+/// ...or at this many while the stockpile is short of logs, since builders and the crafter
+/// are waiting on them.
+const SHORT_LOAD: u32 = 12;
+/// The stockpile counts as short of logs below this many.
+const LOW_LOGS: u32 = 32;
 /// The logs the crafter fetches at once to turn into building materials.
 const CRAFT_LOGS: u32 = 24;
 /// Builders fetch this much of each material at once.
 const BUILD_LOAD: u32 = 64;
 /// Workers use a drop-off chest this close, rather than walking to the square.
 const DEPOT_RANGE: f64 = 24.0;
+/// A job that has taken this many steps (fetching, crafting, walking off to do it) without
+/// being done isn't getting anywhere, and is given up.
+const MAX_JOB_STEPS: u32 = 12;
+/// ...nor is one held this long (three minutes).
+const JOB_PATIENCE: u32 = 3600;
+/// Clumps of grass a bot breaks for seeds in one job.
+const SEED_CLUMPS: u32 = 8;
 
 /// Items worth keeping: everything a role, recipe or building uses, and food.
-fn is_useful(item: u16) -> bool {
+pub(crate) fn is_useful(item: u16) -> bool {
     use Material::*;
     [
         Log,
@@ -43,19 +56,31 @@ fn is_useful(item: u16) -> bool {
         Wheat,
         Bread,
         Sapling,
-        FishingRod,
-        String,
+        Coal,
+        Charcoal,
+        RawIron,
+        IronIngot,
+        RawCopper,
+        CopperIngot,
+        RawGold,
+        GoldIngot,
+        Redstone,
+        Lapis,
+        Diamond,
+        Emerald,
+        Torch,
+        Furnace,
+        Bucket,
+        IronDoor,
     ]
     .iter()
     .any(|m| m.matches(item))
         || Material::is_food(item)
-        || [Item::COAL.id, Item::RAW_IRON.id, Item::COBBLED_DEEPSLATE.id].contains(&item)
+        || item == Item::COBBLED_DEEPSLATE.id
 }
 
 fn is_tool(item: u16) -> bool {
-    [Material::Axe, Material::Pickaxe, Material::Hoe, Material::Shovel, Material::FishingRod]
-        .iter()
-        .any(|m| m.matches(item))
+    Material::is_tool(item)
 }
 
 /// What a bot always keeps when emptying its pockets at the stockpile.
@@ -68,12 +93,14 @@ fn keep_for(role: Role) -> Vec<(Material, u32)> {
     match role {
         Role::Farmer => keep.push((Material::Seeds, 64)),
         Role::Lumberjack => keep.push((Material::Sapling, 8)),
-        Role::Fisher => keep.push((Material::Fish, 4)),
         // The crafter keeps its raw materials, and hands over the bread it bakes.
-        Role::Crafter => keep = vec![(Material::Log, 64), (Material::Stick, 16)],
-        // Builders hold on to what they fetched for the house.
+        // Planks too: they're what stairs and doors are made from, so handing them over only
+        // to make more from logs is a loop that turns all the wood into planks.
+        Role::Crafter => keep = vec![(Material::Log, 64), (Material::Planks, 64), (Material::Stick, 16)],
+        // Builders hold on to what they fetched for the house, logs included.
         Role::Builder => keep.extend([
             (Material::Planks, 64),
+            (Material::Log, 64),
             (Material::WoodenStairs, 64),
             (Material::WoodenDoor, 1),
             (Material::CraftingTable, 4),
@@ -88,6 +115,11 @@ fn keep_for(role: Role) -> Vec<(Material, u32)> {
 
 fn has(inventory: &Inventory, material: Material) -> u32 {
     inventory.count(|i| material.matches(i))
+}
+
+/// How much of `material` the keep list keeps.
+fn kept(keep: &[(Material, u32)], material: Material) -> u32 {
+    keep.iter().filter(|(k, _)| *k == material).map(|&(_, n)| n).sum()
 }
 
 /// Which item of `material` to build with: `prefer` if we carry it, else our largest stack,
@@ -111,10 +143,10 @@ pub(crate) fn block_item(inventory: &Inventory, material: Material, prefer: Opti
 /// Whether a bot carries building goods that aren't for its own job.
 fn carries_foreign_goods(inventory: &Inventory, role: Role) -> bool {
     let keep = keep_for(role);
-    let kept = |m: Material| keep.iter().filter(|(k, _)| *k == m).map(|&(_, n)| n).sum::<u32>();
     // A few logs picked up on the way aren't worth a trip.
     let loose = [
         (Material::Log, 16),
+        (Material::Sapling, 8),
         (Material::Planks, 0),
         (Material::Stick, 0),
         (Material::Cobblestone, 0),
@@ -123,90 +155,75 @@ fn carries_foreign_goods(inventory: &Inventory, role: Role) -> bool {
         (Material::CraftingTable, 0),
         (Material::Chest, 0),
     ];
-    loose.iter().any(|&(m, slack)| has(inventory, m) > kept(m) + slack)
+    loose.iter().any(|&(m, slack)| has(inventory, m) > kept(&keep, m) + slack) || carries_spare_tools(inventory, role, None)
 }
 
-/// The demand the crafter last logged, so it only logs when that changes.
-static LAST_DEMAND: Mutex<Option<Demand>> = Mutex::new(None);
+/// Whether a bot holds tools beyond the one for its own job and `also`, the one its current
+/// job needs. They belong in the stockpile, where the bot that asked for them can find them.
+pub(crate) fn carries_spare_tools(inventory: &Inventory, role: Role, also: Option<Material>) -> bool {
+    [Material::Axe, Material::Pickaxe, Material::Hoe, Material::Shovel]
+        .into_iter()
+        .any(|tool| has(inventory, tool) > u32::from(role.tool() == Some(tool) || also.and_then(Material::tool_kind) == Some(tool)))
+}
 
-/// Whether `demand` differs from what `last` holds, which it then remembers.
-fn demand_changed(last: &mut Option<Demand>, demand: &Demand) -> bool {
-    if last.as_ref() == Some(demand) {
-        return false;
+/// How many logs a bot carries before taking them home: fewer when the stockpile is short,
+/// so the builders and the crafter aren't left waiting while the wood sits in pockets.
+fn log_load(colony: &Colony) -> u32 {
+    if colony.stock(Material::Log) < LOW_LOGS {
+        SHORT_LOAD
+    } else {
+        LOAD
     }
-    *last = Some(demand.clone());
-    true
+}
+
+/// The tool a job can't be done without.
+pub(crate) fn tool_needed(kind: &JobKind) -> Option<Material> {
+    match kind {
+        JobKind::Mine(_) => Some(Material::Pickaxe),
+        JobKind::MineOre(_, ore) => Some(ore.pickaxe()),
+        JobKind::Farm(FarmJob::Till(_)) => Some(Material::Hoe),
+        _ => None,
+    }
+}
+
+/// Whether a job has gone on so long, or taken so many steps, that it isn't getting done.
+fn job_stalled(steps: u32, ticks: u32) -> bool {
+    steps > MAX_JOB_STEPS || ticks > JOB_PATIENCE
+}
+
+/// The next step of a job.
+#[derive(Debug)]
+pub(crate) enum Work {
+    /// Do this, then come back to the job.
+    Do(Task),
+    /// Do this, and the job is done (like handing over what was crafted).
+    Finish(Task),
+    /// Nothing left to do.
+    Done,
+    /// This bot can't do it now, and why.
+    Cannot(String),
 }
 
 impl Agent {
-    pub(crate) fn choose_task(&mut self, senses: &Senses, actions: &mut Vec<Action>) -> Task {
-        let colony = Colony::shared();
-        let inventory = senses.inventory;
-        if senses.in_water {
-            return Task::GetDry;
+    pub(crate) fn choose_task(&mut self, senses: &Senses, actions: &mut Vec<crate::agent::Action>) -> Task {
+        if let Some(task) = self.reflexes(senses, actions) {
+            return task;
         }
-        if self.stuck >= 6 {
-            log::debug!("Bot {} is stuck at {:?}; digging out", self.id, senses.here());
-            return Task::Escape {
-                dig: None,
-                steps: 0,
-                from: senses.here(),
-            };
+        // A request made in an earlier role is no good to the crafter now.
+        Colony::shared().sync_tool_request(self.id, self.role.tool());
+        if let Some(task) = self.continue_job(senses) {
+            return task;
         }
-        if let Some(window) = inventory.open.as_ref() {
-            actions.push(Action::CloseWindow(window.id));
-            return self.rest();
+        if let Some(task) = self.unload(senses) {
+            return task;
         }
-        // Drop what nobody uses, so pockets don't fill with dirt and flowers.
-        if let Some(&junk) = inventory.slots_with(|i| !is_useful(i)).first() {
-            actions.push(Action::Click {
-                window: 0,
-                state_id: inventory.state_id,
-                slot: junk as i16,
-                button: 1,
-                mode: ClickMode::Throw,
-            });
-            return Task::Idle { ticks: 2 };
-        }
-        if senses.food < HUNGRY {
-            if has(inventory, Material::Bread) > 0 || inventory.count(Material::is_food) > 0 {
-                return Task::Eat { ticks: 0 };
-            }
-            if let Some(chest) = colony.chest_with(Material::Bread) {
-                return self.errand(chest, Errand {
-                    withdraw: vec![(Material::Bread, 4)],
-                    ..Errand::default()
-                });
-            }
-        }
-
-        // Fetch the tool for the job, or ask the crafter for one.
-        if let Some(tool) = self.role.tool()
-            && has(inventory, tool) == 0
-        {
-            match colony.chest_with(tool) {
-                Some(chest) => {
-                    return self.errand(chest, Errand {
-                        withdraw: vec![(tool, 1)],
-                        ..Errand::default()
-                    });
-                }
-                None => colony.request_tool(self.id, tool),
-            }
-        }
-
-        match self.role {
-            Role::Lumberjack => self.lumberjack(senses),
-            Role::Miner => self.miner(senses),
-            Role::Farmer => self.farmer(senses),
-            Role::Crafter => self.crafter(senses),
-            Role::Builder => self.builder(senses),
-            Role::Hauler => self.hauler(senses),
-            Role::Fisher => self.fisher(senses),
+        match self.take_job(senses) {
+            Ok(task) => task,
+            Err(why) => self.nothing_to_do(senses, why),
         }
     }
 
-    fn errand(&mut self, chest: (i32, i32, i32), errand: Errand) -> Task {
+    pub(crate) fn errand(&mut self, chest: (i32, i32, i32), errand: Errand) -> Task {
         Task::Chest {
             chest,
             errand,
@@ -214,9 +231,13 @@ impl Agent {
         }
     }
 
-    /// Empties pockets into the stockpile, if there is one and anything would go in.
-    fn deliver(&mut self, senses: &Senses, use_depots: bool) -> Option<Task> {
-        let keep = keep_for(self.role);
+    /// Empties pockets into the stockpile, if there is one and anything would go in. Workers
+    /// out at the quarry or the field use a drop-off chest near by when `use_depots`.
+    pub(crate) fn deliver(&mut self, senses: &Senses, use_depots: bool) -> Option<Task> {
+        self.deliver_keeping(senses, use_depots, keep_for(self.role))
+    }
+
+    fn deliver_keeping(&mut self, senses: &Senses, use_depots: bool, keep: Vec<(Material, u32)>) -> Option<Task> {
         let inventory = senses.inventory;
         let kept: u32 = keep
             .iter()
@@ -240,343 +261,533 @@ impl Agent {
         }))
     }
 
-    /// Carries what workers left in the drop-off chests to the square.
-    fn hauler(&mut self, senses: &Senses) -> Task {
+    /// Whether this bot works out in the field, and drops its loads in the chest there.
+    fn uses_depots(&self) -> bool {
+        matches!(self.role, Role::Lumberjack | Role::Miner | Role::Farmer)
+    }
+
+    /// Carries on with the job we hold: the next step of it, or nothing if it's over.
+    fn continue_job(&mut self, senses: &Senses) -> Option<Task> {
+        let kind = self.job?;
         let colony = Colony::shared();
-        if senses.inventory.count(|_| true) > 0
-            && let Some(chest) = colony.chest_for_deposit(senses.pos)
-        {
-            return self.errand(chest, Errand {
-                deposit: true,
-                ..Errand::default()
-            });
+        if !colony.holds_job(self.id, &kind) {
+            log::debug!("Bot {} is done with \"{}\"", self.id, kind.describe());
+            self.clear_job();
+            return None;
         }
-        if let Some(depot) = colony.fullest_depot() {
-            return self.errand(depot, Errand {
-                take_all: true,
-                ..Errand::default()
-            });
+        if job_stalled(self.job_steps, self.job_ticks) {
+            log::debug!(
+                "Bot {} gives up on \"{}\": not done after {} steps and {} ticks",
+                self.id,
+                kind.describe(),
+                self.job_steps,
+                self.job_ticks
+            );
+            colony.end_job(self.id, &kind, false);
+            self.clear_job();
+            return None;
+        }
+        match self.work_on(senses, kind, self.job_steps) {
+            Work::Do(task) => {
+                self.job_steps += 1;
+                Some(task)
+            }
+            Work::Finish(task) => {
+                colony.end_job(self.id, &kind, true);
+                self.clear_job();
+                Some(task)
+            }
+            Work::Done => {
+                colony.end_job(self.id, &kind, true);
+                self.clear_job();
+                None
+            }
+            Work::Cannot(why) => {
+                log::debug!("Bot {} can't go on with \"{}\": {why}", self.id, kind.describe());
+                colony.end_job(self.id, &kind, false);
+                self.clear_job();
+                None
+            }
+        }
+    }
+
+    fn clear_job(&mut self) {
+        self.job = None;
+        self.job_steps = 0;
+        self.job_ticks = 0;
+        self.idle_reason = None;
+        Colony::shared().report_job(self.id, None, None);
+    }
+
+    /// Takes the best job on the board this bot can do now, and starts on it. If there is
+    /// none, says why.
+    fn take_job(&mut self, senses: &Senses) -> Result<Task, String> {
+        let colony = Colony::shared();
+        let candidates = colony.job_candidates(self.id, self.role, senses.pos);
+        if candidates.is_empty() {
+            return Err(format!("no jobs on the board for a {}", self.role.name()));
+        }
+        let mut why: Option<String> = None;
+        for job in candidates {
+            let kind = job.kind;
+            let (task, finished) = match self.work_on(senses, kind, 0) {
+                Work::Do(task) => (task, false),
+                Work::Finish(task) => (task, true),
+                Work::Done => continue,
+                Work::Cannot(reason) => {
+                    why.get_or_insert_with(|| format!("can't {}: {reason}", kind.describe()));
+                    continue;
+                }
+            };
+            if !colony.claim_job(self.id, &kind) {
+                continue;
+            }
+            log::debug!("Bot {} ({}) takes job #{}: {}", self.id, self.role.name(), job.id, kind.describe());
+            if finished {
+                colony.end_job(self.id, &kind, true);
+            } else {
+                self.job = Some(kind);
+                self.job_steps = 1;
+                self.job_ticks = 0;
+                self.job_start = match kind {
+                    JobKind::Craft(material, _) | JobKind::Smelt(material, _) => has(senses.inventory, material),
+                    _ => 0,
+                };
+                self.idle_reason = None;
+                colony.report_job(self.id, Some(kind.describe()), None);
+            }
+            return Ok(task);
+        }
+        Err(why.unwrap_or_else(|| "every job on offer is taken".into()))
+    }
+
+    /// Nothing on the board for us: take home what we carry, else look busy near town, and
+    /// say why.
+    fn nothing_to_do(&mut self, senses: &Senses, why: String) -> Task {
+        if self.idle_reason.as_ref() != Some(&why) {
+            log::debug!("Bot {} ({}) has nothing to do: {why}", self.id, self.role.name());
+            Colony::shared().report_job(self.id, None, Some(why.clone()));
+            self.idle_reason = Some(why);
+        }
+        let use_depots = self.uses_depots();
+        if senses.inventory.count(|i| !Material::Bread.matches(i) && !is_tool(i)) > 0
+            && let Some(task) = self.deliver(senses, use_depots)
+        {
+            return task;
         }
         self.wander(senses)
     }
 
-    fn lumberjack(&mut self, senses: &Senses) -> Task {
-        // Builders and the crafter pitch in here too, and take their logs to the square.
-        let depots = matches!(self.role, Role::Lumberjack | Role::Miner | Role::Farmer);
+    /// Takes a full load home before starting another job: logs, stone or wheat by the
+    /// stack, pockets nearly full, or goods that are no use to this role.
+    fn unload(&mut self, senses: &Senses) -> Option<Task> {
         let inventory = senses.inventory;
-        if (has(inventory, Material::Log) >= LOAD || inventory.free_slots() < 4)
-            && let Some(task) = self.deliver(senses, depots)
-        {
-            return task;
+        let keep = keep_for(self.role);
+        let loads = [
+            (Material::Log, log_load(Colony::shared())),
+            (Material::Cobblestone, 64),
+            (Material::Wheat, 16),
+        ];
+        let loaded = loads.iter().any(|&(m, n)| has(inventory, m).saturating_sub(kept(&keep, m)) >= n);
+        // The crafter's made goods count too: what it made in an earlier job goes in now.
+        if loaded || inventory.free_slots() < 4 || carries_foreign_goods(inventory, self.role) {
+            let use_depots = self.uses_depots();
+            return self.deliver(senses, use_depots);
         }
-        if let Some(tree) = Colony::shared().claim_tree(self.id, senses.pos) {
-            return Task::Chop {
+        None
+    }
+
+    /// The tool a job goes better or only with. `Ok(None)` if we have it or can do without,
+    /// `Ok(Some(task))` to go and fetch one from the stockpile. Only bots whose role this is
+    /// the work of ask the crafter for one; the rest leave the job to them.
+    fn fetch_tool(&mut self, senses: &Senses, tool: Material, required: bool, work: WorkType) -> Result<Option<Task>, String> {
+        let primary = jobs::primary(self.role) == work;
+        let colony = Colony::shared();
+        if has(senses.inventory, tool) > 0 {
+            // The tool of our own trade: trade it in for an iron one once the stockpile has one.
+            // The old one is then a spare, and goes back.
+            if primary
+                && let Some(better) = tool.iron()
+                && has(senses.inventory, better) == 0
+                && let Some(chest) = colony.chest_with(better)
+            {
+                log::debug!("Bot {} fetches a better {} from {chest:?}", self.id, better.label());
+                return Ok(Some(self.errand(chest, Errand {
+                    withdraw: vec![(better, 1)],
+                    ..Errand::default()
+                })));
+            }
+            return Ok(None);
+        }
+        if !required && !primary {
+            return Ok(None);
+        }
+        if let Some(chest) = colony.chest_with(tool) {
+            log::debug!("Bot {} fetches a {tool:?} from {chest:?} for its job", self.id);
+            return Ok(Some(self.errand(chest, Errand {
+                withdraw: vec![(tool, 1)],
+                ..Errand::default()
+            })));
+        }
+        if primary {
+            colony.request_tool(self.id, tool);
+        }
+        if required {
+            Err(format!(
+                "needs a {}; none in the stockpile{}",
+                tool.label(),
+                if primary { " (asked the crafter for one)" } else { "" }
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The next step of `kind`, `steps` steps into it.
+    pub(crate) fn work_on(&mut self, senses: &Senses, kind: JobKind, steps: u32) -> Work {
+        let colony = Colony::shared();
+        let inventory = senses.inventory;
+        let work = kind.work();
+        let tool = match kind {
+            JobKind::Chop(_) => self.fetch_tool(senses, Material::Axe, false, work),
+            // Iron or copper ore in the quarry's way is kept only with a stone pickaxe.
+            JobKind::Mine(p) => {
+                let stone = recipes::pickaxe_for(senses.world.block(p.0, p.1, p.2)) == Some(Material::StonePickaxe);
+                let pickaxe = if stone { Material::StonePickaxe } else { Material::Pickaxe };
+                self.fetch_tool(senses, pickaxe, true, work)
+            }
+            _ => match tool_needed(&kind) {
+                Some(tool) => self.fetch_tool(senses, tool, true, work),
+                None => Ok(None),
+            },
+        };
+        match tool {
+            Ok(Some(task)) => return Work::Do(task),
+            Err(why) => return Work::Cannot(why),
+            Ok(None) => {}
+        }
+        match kind {
+            JobKind::Chop(tree) => Work::Do(Task::Chop {
                 tree,
                 dig: None,
                 topped: false,
-            };
-        }
-        // No trees left nearby: bring home what we have.
-        if has(inventory, Material::Log) > 0
-            && let Some(task) = self.deliver(senses, depots)
-        {
-            return task;
-        }
-        self.wander(senses)
-    }
-
-    fn miner(&mut self, senses: &Senses) -> Task {
-        let colony = Colony::shared();
-        let inventory = senses.inventory;
-        if (has(inventory, Material::Cobblestone) >= 64 || inventory.free_slots() < 4)
-            && let Some(task) = self.deliver(senses, true)
-        {
-            return task;
-        }
-        if has(inventory, Material::Pickaxe) > 0
-            && let Some(target) = colony.claim_dig(senses.world, self.id, senses.pos)
-        {
-            return Task::Quarry { target, dig: None };
-        }
-        if has(inventory, Material::Cobblestone) > 0
-            && let Some(task) = self.deliver(senses, true)
-        {
-            return task;
-        }
-        // No pickaxe yet: help with the wood until the crafter makes one.
-        self.lumberjack(senses)
-    }
-
-    /// Fishes at the town's pond, and takes the catch home once there is a load of it.
-    fn fisher(&mut self, senses: &Senses) -> Task {
-        let inventory = senses.inventory;
-        if (has(inventory, Material::Fish) >= 12 || inventory.free_slots() < 4)
-            && let Some(task) = self.deliver(senses, true)
-        {
-            return task;
-        }
-        if has(inventory, Material::FishingRod) > 0
-            && let Some(spot) = Colony::shared().fishing_spot()
-        {
-            return Task::Fish {
-                spot,
-                stage: FishStage::Travel,
-                ticks: 0,
-                casts: 0,
-            };
-        }
-        if has(inventory, Material::Fish) > 0
-            && let Some(task) = self.deliver(senses, true)
-        {
-            return task;
-        }
-        // No rod yet: help with the wood until the crafter finds the string for one.
-        self.lumberjack(senses)
-    }
-
-    fn farmer(&mut self, senses: &Senses) -> Task {
-        let colony = Colony::shared();
-        let inventory = senses.inventory;
-        // Goods picked up while helping out aren't ours to hold on to.
-        if (has(inventory, Material::Wheat) >= 16
-            || inventory.free_slots() < 4
-            || carries_foreign_goods(inventory, Role::Farmer))
-            && let Some(task) = self.deliver(senses, true)
-        {
-            return task;
-        }
-        let has_hoe = has(inventory, Material::Hoe) > 0;
-        let seeds = has(inventory, Material::Seeds);
-        if let Some(job) = colony.claim_farm(senses.world, self.id, senses.pos, has_hoe, seeds > 0) {
-            return Task::Farm {
-                job,
-                dig: None,
-                wait: 0,
-                attempts: 0,
-            };
-        }
-        // Grass drops seeds now and then.
-        if seeds < 16
-            && let Some(grass) = self.find_grass(senses)
-        {
-            return Task::Seeds {
-                target: grass,
-                dig: None,
-            };
-        }
-        if has(inventory, Material::Wheat) > 0
-            && let Some(task) = self.deliver(senses, true)
-        {
-            return task;
-        }
-        self.lumberjack(senses)
-    }
-
-    fn find_grass(&self, senses: &Senses) -> Option<(i32, i32, i32)> {
-        let center = Colony::shared().farm_center().unwrap_or_else(|| senses.here());
-        let view = senses.world.view();
-        let grass = [Block::SHORT_GRASS.id, Block::TALL_GRASS.id, Block::FERN.id];
-        let mut best = None;
-        let mut best_distance = i32::MAX;
-        for x in center.0 - 16..=center.0 + 16 {
-            for z in center.2 - 16..=center.2 + 16 {
-                for y in center.1 - 3..=center.1 + 4 {
-                    let block = BlockStateId::new_or_air(view.block(x, y, z)).to_block();
-                    if grass.contains(&block.id) && can_stand(&view, (x, y, z)) {
-                        let d = (x - center.0).abs() + (z - center.2).abs();
-                        if d < best_distance {
-                            best_distance = d;
-                            best = Some((x, y, z));
-                        }
-                    }
+            }),
+            JobKind::Mine(target) => Work::Do(Task::Quarry { target, dig: None }),
+            JobKind::MineOre(target, ore) => Work::Do(Task::Ore { target, ore, dig: None }),
+            JobKind::Smelt(output, n) => self.smelt_step(senses, output, n, steps),
+            JobKind::Torch(pos, _) => {
+                if !is_any_air(senses.world.block(pos.0, pos.1, pos.2)) {
+                    return Work::Done;
+                }
+                if has(inventory, Material::Torch) > 0 {
+                    return Work::Do(place(pos, Material::Torch));
+                }
+                match colony.chest_with(Material::Torch) {
+                    Some(chest) if steps < 2 => Work::Do(self.errand(chest, Errand {
+                        withdraw: vec![(Material::Torch, 8)],
+                        ..Errand::default()
+                    })),
+                    _ => Work::Cannot("no torches in pockets or the stockpile".into()),
                 }
             }
-        }
-        best
-    }
-
-    fn builder(&mut self, senses: &Senses) -> Task {
-        let colony = Colony::shared();
-        let inventory = senses.inventory;
-        if let Some(job) = colony.claim_build(senses.world, self.id, senses.pos, |m| has(inventory, m) > 0) {
-            return self.start_build(job);
-        }
-        // Fetch what the house needs that the stockpile has.
-        let needs = colony.building_needs(senses.world, senses.pos);
-        let fetch: Vec<(Material, u32)> = needs
-            .iter()
-            .filter(|(m, _)| colony.stock(*m) > 0)
-            .map(|&(m, n)| (m, n.min(BUILD_LOAD)))
-            .filter(|&(m, n)| has(inventory, m) < n)
-            .collect();
-        if !fetch.is_empty()
-            && let Some(chest) = colony.chest_with(fetch[0].0)
-        {
-            return self.errand(chest, Errand {
-                deposit: false,
-                keep: Vec::new(),
-                withdraw: fetch,
-                take_all: false,
-            });
-        }
-        // Waiting on materials: pitch in where they come from.
-        let short_of_stone = needs.iter().any(|(m, _)| *m == Material::Cobblestone)
-            && colony.stock(Material::Cobblestone) == 0;
-        if short_of_stone && has(inventory, Material::Pickaxe) > 0 {
-            return self.miner(senses);
-        }
-        self.lumberjack(senses)
-    }
-
-    fn crafter(&mut self, senses: &Senses) -> Task {
-        let colony = Colony::shared();
-        let inventory = senses.inventory;
-        let demand = colony.demand(senses.world);
-        let square = colony.square();
-        if demand_changed(&mut LAST_DEMAND.lock().unwrap(), &demand) {
-            log::debug!("Bot {} (crafter) sees {demand:?}", self.id);
-        }
-
-        // Set up the square first: the crafting table, then a chest.
-        if demand.table
-            && let Some(square) = square
-        {
-            if has(inventory, Material::CraftingTable) > 0 {
-                return place(square.table, Material::CraftingTable);
-            }
-            if let Some(task) = self.make(senses, recipes::crafting_table(), 1) {
-                return task;
-            }
-        }
-        if let Some(site) = colony.next_chest_site()
-            && (demand.chest || !colony.has_stockpile())
-            && !demand.table
-        {
-            if has(inventory, Material::Chest) > 0 {
-                return place(site, Material::Chest);
-            }
-            if let Some(task) = self.make(senses, recipes::chest(), 1) {
-                return task;
-            }
-        }
-        // Then a drop-off chest for the workers out at the quarry and the field.
-        if let Some(site) = demand.depot
-            && colony.has_stockpile()
-            && !demand.table
-        {
-            if has(inventory, Material::Chest) > 0 {
-                return place(site, Material::Chest);
-            }
-            if let Some(task) = self.make(senses, recipes::chest(), 1) {
-                return task;
-            }
-        }
-        // Without a stockpile there's nothing to fetch from: gather wood for it.
-        if !colony.has_stockpile() {
-            return self.lumberjack(senses);
-        }
-        // Hand over what's been made before making more: tools others wait for, and goods.
-        let made_tools = inventory.count(is_tool) > 0;
-        let made_goods = has(inventory, Material::WoodenStairs) >= 16
-            || has(inventory, Material::WoodenDoor) > 0
-            || has(inventory, Material::Planks) >= 64
-            || has(inventory, Material::Bread) > 0;
-        if (made_tools || made_goods)
-            && let Some(task) = self.deliver(senses, false)
-        {
-            return task;
-        }
-
-        // Then what others are waiting for: tools first, then house materials and bread.
-        for tool in demand.tools.iter().filter(|t| has(inventory, **t) == 0) {
-            let stone = colony.stock(Material::Cobblestone) + has(inventory, Material::Cobblestone) >= 3;
-            let recipe = match tool {
-                Material::FishingRod => Some(recipes::fishing_rod()),
-                _ => recipes::tool(*tool, stone),
-            };
-            if let Some(recipe) = recipe
-                && let Some(task) = self.make(senses, recipe, 1)
-            {
-                return task;
-            }
-        }
-        let mut wants: Vec<(Recipe, u32)> = Vec::new();
-        let roof = colony.roof_wood();
-        for &(material, n) in &demand.building {
-            // What we already carry is on its way to the stockpile.
-            let Some(n) = n.checked_sub(has(inventory, material)).filter(|&n| n > 0) else {
-                continue;
-            };
-            let recipe = match material {
-                Material::WoodenStairs => self.wood_for(senses, 6, roof).and_then(recipes::stairs),
-                Material::WoodenDoor => self.wood_for(senses, 6, roof).and_then(recipes::door),
-                Material::Planks => self.log_for(senses).and_then(recipes::planks),
-                Material::Fence => self.wood_for(senses, 4, None).and_then(recipes::fence),
-                Material::CraftingTable => Some(recipes::crafting_table()),
-                Material::Chest => Some(recipes::chest()),
-                _ => continue,
-            };
-            match recipe {
-                Some(recipe) => {
-                    let times = match material {
-                        Material::WoodenStairs => n.div_ceil(4).min(16),
-                        Material::WoodenDoor => n.div_ceil(3).min(4),
-                        // One craft per log of the kind we carry.
-                        Material::Planks => {
-                            let log = recipe.grid[0][0].map_or(0, |i| inventory.count(|item| i.matches(item)));
-                            n.div_ceil(4).min(16).min(log.max(1))
-                        }
-                        Material::CraftingTable | Material::Chest => n.min(2),
-                        Material::Fence => n.div_ceil(3).min(8),
-                        _ => 1,
-                    };
-                    wants.push((recipe, times));
-                }
-                // Logs first; what wood they are decides the stairs and doors.
-                None if colony.stock(Material::Log) > 0 => {
-                    if let Some(chest) = colony.chest_with(Material::Log) {
-                        return self.errand(chest, Errand {
-                            withdraw: vec![(Material::Log, CRAFT_LOGS)],
+            JobKind::Farm(job) => {
+                // Tilled soil is planted straight away, so tilling takes seeds too.
+                if !matches!(job, FarmJob::Harvest(_)) && has(inventory, Material::Seeds) == 0 {
+                    return match colony.chest_with(Material::Seeds) {
+                        Some(chest) if steps < 2 => Work::Do(self.errand(chest, Errand {
+                            withdraw: vec![(Material::Seeds, 16)],
                             ..Errand::default()
-                        });
+                        })),
+                        _ => Work::Cannot("no seeds to plant: none in pockets or the stockpile".into()),
+                    };
+                }
+                Work::Do(Task::Farm {
+                    job,
+                    dig: None,
+                    wait: 0,
+                    attempts: 0,
+                })
+            }
+            JobKind::GatherSeeds => {
+                // A few clumps a job: one in eight drops a seed. The board takes the job down
+                // once there are seeds enough for the field.
+                if steps >= SEED_CLUMPS || has(inventory, Material::Seeds) >= 16 {
+                    return Work::Done;
+                }
+                match self.find_grass(senses) {
+                    Some(target) => Work::Do(Task::Seeds { target, dig: None }),
+                    None => Work::Cannot("no grass near the field".into()),
+                }
+            }
+            JobKind::Build(job) => {
+                let StepKind::Place(material, _) = job.step.kind else {
+                    return Work::Do(self.start_build(job));
+                };
+                if has(inventory, material) > 0 {
+                    return Work::Do(self.start_build(job));
+                }
+                if colony.stock(material) == 0 || steps >= 2 {
+                    return Work::Cannot(format!("no {} in pockets or the stockpile", material.label()));
+                }
+                // Fetch what the building needs that the stockpile has, this block's first.
+                let mut fetch: Vec<(Material, u32)> = vec![(material, BUILD_LOAD)];
+                let target = (f64::from(job.step.pos.0), f64::from(job.step.pos.1), f64::from(job.step.pos.2));
+                for (m, n) in colony.building_needs(senses.world, target) {
+                    if m != material && colony.stock(m) > 0 && has(inventory, m) < n.min(BUILD_LOAD) {
+                        fetch.push((m, n.min(BUILD_LOAD)));
                     }
                 }
-                None => {}
+                match colony.chest_with(material) {
+                    Some(chest) => Work::Do(self.errand(chest, Errand {
+                        withdraw: fetch,
+                        ..Errand::default()
+                    })),
+                    None => Work::Cannot("the stockpile's chests are unknown".into()),
+                }
+            }
+            JobKind::Haul(depot) => {
+                if steps == 0 {
+                    if !colony.has_stockpile() {
+                        return Work::Cannot("no stockpile chest to haul to".into());
+                    }
+                    if inventory.free_slots() < 6 {
+                        return Work::Cannot("pockets too full to haul".into());
+                    }
+                    return Work::Do(self.errand(depot, Errand {
+                        take_all: true,
+                        ..Errand::default()
+                    }));
+                }
+                match self.deliver(senses, false) {
+                    Some(task) => Work::Finish(task),
+                    None => Work::Done,
+                }
+            }
+            JobKind::Craft(material, n) => {
+                // What we already carry of it goes to the stockpile first, as do the results.
+                let made = if steps == 0 { has(inventory, material) > 0 } else { has(inventory, material) > self.job_start };
+                if made {
+                    let keep = keep_for(self.role).into_iter().filter(|(m, _)| *m != material).collect();
+                    return match self.deliver_keeping(senses, false, keep) {
+                        Some(task) => Work::Finish(task),
+                        None => Work::Done,
+                    };
+                }
+                match self.craft_step(senses, material, n) {
+                    Ok(task) => Work::Do(task),
+                    Err(why) => Work::Cannot(why),
+                }
+            }
+            JobKind::Station(pos, material) => {
+                if !is_open(senses.world.block(pos.0, pos.1, pos.2)) {
+                    return Work::Done;
+                }
+                if has(inventory, material) > 0 {
+                    return Work::Do(place(pos, material));
+                }
+                let (recipe, from) = match material {
+                    Material::CraftingTable => (recipes::crafting_table(), "wood"),
+                    Material::Furnace => (recipes::furnace(), "cobblestone"),
+                    _ => (recipes::chest(), "wood"),
+                };
+                match self.make(senses, recipe, 1) {
+                    Some(task) => Work::Do(task),
+                    None => Work::Cannot(format!("no {from} for a {} in pockets or the stockpile", material.label())),
+                }
             }
         }
-        if demand.bread {
-            wants.push((recipes::bread(), 4));
-        }
-        for (recipe, times) in wants {
-            if let Some(task) = self.make(senses, recipe, times) {
-                return task;
-            }
-        }
+    }
 
-        // Nothing wanted right now: put away what we made, then help with the wood.
-        let products = inventory
-            .slots_with(|i| !Material::Log.matches(i) && !is_tool(i))
-            .len();
-        if products > 0
-            && let Some(task) = self.deliver(senses, false)
-        {
-            return task;
+    /// The next step towards crafting `n` of `material` for the stockpile.
+    fn craft_step(&mut self, senses: &Senses, material: Material, n: u32) -> Result<Task, String> {
+        let colony = Colony::shared();
+        let inventory = senses.inventory;
+        if material.tool_kind().is_some() {
+            let stone = colony.stock(Material::Cobblestone) + has(inventory, Material::Cobblestone) >= 3;
+            let (head, from) = match material {
+                Material::IronPickaxe | Material::IronAxe | Material::IronHoe | Material::IronShovel => (Head::Iron, "iron ingots"),
+                Material::StonePickaxe => (Head::Stone, "cobblestone"),
+                _ if stone => (Head::Stone, "cobblestone"),
+                _ => (Head::Wood, "planks"),
+            };
+            let recipe = recipes::tool(material, head).ok_or("no recipe for it")?;
+            return self.make(senses, recipe, 1).ok_or_else(|| format!("no {from} or sticks for it in pockets or the stockpile"));
         }
-        // Building materials matter more than more wood: stock up on logs to craft from.
-        let wood_wanted = demand
-            .building
-            .iter()
-            .any(|(m, _)| matches!(m, Material::WoodenStairs | Material::WoodenDoor | Material::Planks));
-        if wood_wanted
-            && has(inventory, Material::Log) < CRAFT_LOGS
-            && let Some(chest) = colony.chest_with(Material::Log)
+        if material == Material::Torch {
+            // Coal first, charcoal if that's all there is; the recipe takes either.
+            let (fuel, count) = [(Material::Coal, Item::COAL.id), (Material::Charcoal, Item::CHARCOAL.id)]
+                .into_iter()
+                .map(|(m, item)| (item, has(inventory, m) + colony.stock(m)))
+                .find(|&(_, count)| count > 0)
+                .ok_or("no coal or charcoal in pockets or the stockpile")?;
+            let times = n.div_ceil(4).min(4).min(count);
+            return self.make(senses, recipes::torch(fuel), times).ok_or_else(|| "can't get coal and sticks for torches".into());
+        }
+        if material == Material::Bread {
+            // Only as many loaves as there is wheat for, or the crafter goes on fetching wheat
+            // that isn't there.
+            let wheat = has(inventory, Material::Wheat) + colony.stock(Material::Wheat);
+            let times = n.min(4).min(wheat / 3).max(1);
+            return self.make(senses, recipes::bread(), times).ok_or_else(|| "needs 3 wheat".into());
+        }
+        let roof = colony.roof_wood();
+        // Stairs and doors take six planks of one wood a craft. With too little wood in our
+        // pockets, fetch planks from the stockpile (which may hold hundreds) rather than
+        // waiting on logs of one particular wood.
+        if matches!(material, Material::WoodenStairs | Material::WoodenDoor)
+            && self.wood_for(senses, 6, roof).is_none()
+            && colony.stock(Material::Planks) >= 6
+            && let Some(chest) = colony.chest_with(Material::Planks)
         {
-            return self.errand(chest, Errand {
-                withdraw: vec![(Material::Log, CRAFT_LOGS)],
+            return Ok(self.errand(chest, Errand {
+                withdraw: vec![(Material::Planks, 64)],
                 ..Errand::default()
+            }));
+        }
+        let recipe = match material {
+            Material::WoodenStairs => self.wood_for(senses, 6, roof).and_then(recipes::stairs),
+            Material::WoodenDoor => self.wood_for(senses, 6, roof).and_then(recipes::door),
+            Material::Planks => self.log_for(senses).and_then(recipes::planks),
+            Material::Fence => self.wood_for(senses, 4, None).and_then(recipes::fence),
+            Material::CraftingTable => Some(recipes::crafting_table()),
+            Material::Chest => Some(recipes::chest()),
+            Material::Furnace => Some(recipes::furnace()),
+            Material::Bucket => Some(recipes::bucket()),
+            Material::IronDoor => Some(recipes::iron_door()),
+            other => return Err(format!("{} isn't crafted", other.label())),
+        };
+        let Some(recipe) = recipe else {
+            // Logs first; what wood they are decides the stairs and doors.
+            if let Some(chest) = colony.chest_with(Material::Log) {
+                return Ok(self.errand(chest, Errand {
+                    withdraw: vec![(Material::Log, CRAFT_LOGS)],
+                    ..Errand::default()
+                }));
+            }
+            return Err("no wood to make it from: no logs or planks in pockets or the stockpile".into());
+        };
+        // Never more crafts than the wood we carry covers, or the crafter goes off to fetch
+        // logs of exactly that wood and can loop on it forever.
+        let wood = |r: &Recipe| r.grid[0][0].map_or(0, |i| wood_count(inventory, ingredient_item(i)) / 6);
+        let times = match material {
+            Material::WoodenStairs => n.div_ceil(4).min(16).min(wood(&recipe).max(1)),
+            Material::WoodenDoor => n.div_ceil(3).min(4).min(wood(&recipe).max(1)),
+            // One craft per log of the kind we carry.
+            Material::Planks => {
+                let log = recipe.grid[0][0].map_or(0, |i| inventory.count(|item| i.matches(item)));
+                n.div_ceil(4).min(16).min(log.max(1))
+            }
+            Material::CraftingTable | Material::Chest => n.min(2),
+            Material::Fence => n.div_ceil(3).min(8),
+            _ => 1,
+        };
+        self.make(senses, recipe, times)
+            .ok_or_else(|| "can't get the ingredients: not in pockets or the stockpile".into())
+    }
+
+    /// The next step of smelting `n` of `output` at the square's furnace: take home what came
+    /// out, else fetch what goes in and something to burn, and load the furnace. Loading it is
+    /// a job done; once the furnace has worked through it, the next visit takes the results.
+    fn smelt_step(&mut self, senses: &Senses, output: Material, n: u32, steps: u32) -> Work {
+        let colony = Colony::shared();
+        let inventory = senses.inventory;
+        let Some(furnace) = colony.furnace() else {
+            return Work::Cannot("no furnace at the square".into());
+        };
+        let Some(input) = recipes::smelt_input(output) else {
+            return Work::Cannot(format!("the furnace doesn't make {}", output.label()));
+        };
+        // What came out goes to the stockpile.
+        if steps > 0 && has(inventory, output) > self.job_start {
+            let keep = keep_for(self.role).into_iter().filter(|(m, _)| *m != output && *m != input).collect();
+            return match self.deliver_keeping(senses, false, keep) {
+                Some(task) => Work::Finish(task),
+                None => Work::Done,
+            };
+        }
+        if let Some(busy) = colony.furnace_busy(senses.world) {
+            // Busy since we loaded it: that was the job.
+            return if steps == 0 { Work::Cannot(busy) } else { Work::Done };
+        }
+        let (in_furnace, fuel_in) = colony.furnace_holds().unwrap_or_default();
+        let carried = has(inventory, input);
+        // Logs aren't burnt to smelt logs into charcoal; the planks are.
+        let fuels: Vec<Material> = recipes::FUELS.into_iter().filter(|&f| f != input).collect();
+        let fuel = fuels.iter().copied().find(|&f| has(inventory, f) > 0);
+        let batch = n.clamp(1, 16);
+        // Ore to put in, or ore left in a furnace that isn't busy (it went out), with nothing
+        // in the fuel slot and none in our pockets: something to burn first, from the stockpile.
+        let to_smelt = carried.min(batch) + u32::from(in_furnace.count);
+        if fuel.is_none() && fuel_in.is_empty() && to_smelt > 0 {
+            let Some((stocked, chest)) = fuels.iter().find_map(|&f| Some((f, colony.chest_with(f)?))) else {
+                return Work::Cannot("no fuel (coal, charcoal, planks or logs) in pockets or the stockpile".into());
+            };
+            if steps >= 4 {
+                return Work::Cannot("couldn't get fuel from the stockpile".into());
+            }
+            let count = recipes::fuel_for(recipes::fuel_example(stocked), to_smelt).max(1);
+            return Work::Do(self.errand(chest, Errand {
+                withdraw: vec![(stocked, count)],
+                ..Errand::default()
+            }));
+        }
+        if carried > 0 || !in_furnace.is_empty() {
+            // Load it, or (with nothing to put in) take out what's done and keep it burning.
+            let load = FurnaceLoad {
+                input: (carried > 0).then_some(input),
+                inputs: carried.min(batch),
+                fuel,
+            };
+            if load.input.is_none() && steps > 0 {
+                return Work::Done;
+            }
+            return Work::Do(Task::Furnace {
+                furnace,
+                load,
+                stage: Stage::Travel,
+                rounds: 0,
             });
         }
-        self.lumberjack(senses)
+        if steps >= 3 {
+            return Work::Cannot(format!("couldn't get {} from the stockpile", input.label()));
+        }
+        let Some(chest) = colony.chest_with(input) else {
+            return Work::Cannot(format!("no {} in pockets or the stockpile", input.label()));
+        };
+        let mut withdraw = vec![(input, batch)];
+        if let Some(&stocked) = fuels.iter().find(|&&f| colony.stock(f) > 0)
+            && fuel.is_none()
+        {
+            withdraw.push((stocked, recipes::fuel_for(recipes::fuel_example(stocked), batch).max(1)));
+        }
+        Work::Do(self.errand(chest, Errand {
+            withdraw,
+            ..Errand::default()
+        }))
+    }
+
+    /// The grass nearest the field to break for seeds, where the bot can stand to pick them
+    /// up. Not in spawn protection, where the server won't let it be broken.
+    fn find_grass(&self, senses: &Senses) -> Option<(i32, i32, i32)> {
+        let colony = Colony::shared();
+        let center = colony.farm_center().unwrap_or_else(|| senses.here());
+        let grass = [Block::SHORT_GRASS.id, Block::TALL_GRASS.id, Block::FERN.id];
+        let mut found: Vec<(i32, (i32, i32, i32))> = Vec::new();
+        {
+            let view = senses.world.view();
+            for x in center.0 - 16..=center.0 + 16 {
+                for z in center.2 - 16..=center.2 + 16 {
+                    for y in center.1 - 3..=center.1 + 4 {
+                        let block = BlockStateId::new_or_air(view.block(x, y, z)).to_block();
+                        if grass.contains(&block.id) && can_stand(&view, (x, y, z)) {
+                            found.push(((x - center.0).abs() + (z - center.2).abs(), (x, y, z)));
+                        }
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found.into_iter().map(|(_, pos)| pos).find(|&(x, _, z)| !colony.is_protected(x, z))
     }
 
     /// The planks to make stairs or a door from: a wood we carry `n` planks' worth of, in
@@ -615,7 +826,7 @@ impl Agent {
                 {
                     let log = match ingredient {
                         Ingredient::Item(planks) => inventory
-                            .slots_with(|i| recipes::planks(i).is_some_and(|r| r.result == planks))
+                            .slots_with(|i| Material::Log.matches(i) && recipes::planks(i).is_some_and(|r| r.result == planks))
                             .first()
                             .map(|&s| inventory.slot(s).item),
                         _ => inventory
@@ -711,6 +922,12 @@ fn pick_wood(inventory: &Inventory, n: u32, prefer: Option<u16>) -> Option<u16> 
         .map(|(planks, _)| planks)
 }
 
+/// The planks of kind `planks` we carry or can make from our logs.
+fn wood_count(inventory: &Inventory, planks: u16) -> u32 {
+    let logs = inventory.count(|i| Material::Log.matches(i) && recipes::planks(i).is_some_and(|r| r.result == planks));
+    inventory.count(|i| i == planks) + 4 * logs
+}
+
 fn ingredient_item(ingredient: Ingredient) -> u16 {
     match ingredient {
         Ingredient::Item(item) => item,
@@ -765,7 +982,6 @@ mod tests {
             horizontal_collision: false,
             inventory: &inventory,
             food: 20,
-            bite: false,
         };
         let mut agent = Agent::new();
         let task = agent.make(&senses, recipes::crafting_table(), 1).unwrap();
@@ -784,7 +1000,6 @@ mod tests {
             horizontal_collision: false,
             inventory: &inventory,
             food: 20,
-            bite: false,
         };
         let Task::Craft { recipe, .. } = agent.make(&senses, recipes::crafting_table(), 1).unwrap() else {
             panic!("expected a craft");
@@ -798,6 +1013,25 @@ mod tests {
             inventory.set_hotbar(n, Stack { item, count });
         }
         inventory
+    }
+
+    #[test]
+    fn counts_the_planks_of_one_wood_including_logs() {
+        let inventory = inventory_of(&[(Item::OAK_PLANKS.id, 5), (Item::OAK_LOG.id, 2), (Item::BIRCH_LOG.id, 9)]);
+        assert_eq!(wood_count(&inventory, Item::OAK_PLANKS.id), 13);
+        assert_eq!(wood_count(&inventory, Item::BIRCH_PLANKS.id), 36);
+        assert_eq!(wood_count(&inventory, Item::SPRUCE_PLANKS.id), 0);
+    }
+
+    #[test]
+    fn spare_tools_are_foreign_goods() {
+        let axe = Item::WOODEN_AXE.id;
+        let pick = Item::STONE_PICKAXE.id;
+        let inventory = inventory_of(&[(axe, 1), (pick, 1)]);
+        assert!(carries_spare_tools(&inventory, Role::Lumberjack, None));
+        assert!(!carries_spare_tools(&inventory_of(&[(axe, 1)]), Role::Lumberjack, None));
+        assert!(carries_spare_tools(&inventory_of(&[(axe, 1)]), Role::Builder, None));
+        assert!(carries_foreign_goods(&inventory, Role::Miner));
     }
 
     #[test]
@@ -838,13 +1072,53 @@ mod tests {
     }
 
     #[test]
-    fn logs_the_demand_only_when_it_changes() {
-        let mut last = None;
-        let mut demand = Demand::default();
-        assert!(demand_changed(&mut last, &demand));
-        assert!(!demand_changed(&mut last, &demand));
-        demand.bread = true;
-        assert!(demand_changed(&mut last, &demand));
-        assert!(!demand_changed(&mut last, &demand));
+    fn stalled_jobs_are_given_up() {
+        assert!(!job_stalled(3, 600));
+        assert!(job_stalled(MAX_JOB_STEPS + 1, 10));
+        assert!(job_stalled(1, JOB_PATIENCE + 1));
+    }
+
+    #[test]
+    fn the_tool_a_job_needs_is_not_spare() {
+        let pick = inventory_of(&[(Item::WOODEN_PICKAXE.id, 1)]);
+        assert!(carries_spare_tools(&pick, Role::Builder, None));
+        let mine = JobKind::Mine((0, 60, 0));
+        assert!(!carries_spare_tools(&pick, Role::Builder, tool_needed(&mine)));
+        assert_eq!(tool_needed(&JobKind::Chop((0, 64, 0))), None);
+    }
+
+    #[test]
+    fn loads_beyond_what_a_role_keeps() {
+        // Builders keep the logs they fetched for a house, lumberjacks take them home.
+        let keep = keep_for(Role::Builder);
+        assert_eq!(kept(&keep, Material::Log), 64);
+        assert_eq!(kept(&keep_for(Role::Lumberjack), Material::Log), 0);
+    }
+
+    #[test]
+    fn a_crafter_hands_over_what_it_carries_before_crafting_more() {
+        let world = crate::world::flat_test_world();
+        let inventory = inventory_of(&[(Item::OAK_STAIRS.id, 8)]);
+        let senses = Senses {
+            world: &world,
+            pos: (0.5, 64.0, 0.5),
+            on_ground: true,
+            in_water: false,
+            horizontal_collision: false,
+            inventory: &inventory,
+            food: 20,
+        };
+        let mut agent = Agent::new();
+        agent.role = Role::Crafter;
+        // With no stockpile known there's nowhere to put them: the job is done for this bot.
+        let work = agent.work_on(&senses, JobKind::Craft(Material::WoodenStairs, 20), 0);
+        assert!(matches!(work, Work::Done | Work::Finish(Task::Chest { .. })), "{work:?}");
+        // With no wood at all, it says so.
+        let empty = Inventory::default();
+        let senses = Senses { inventory: &empty, ..senses };
+        let Work::Cannot(why) = agent.work_on(&senses, JobKind::Craft(Material::WoodenDoor, 1), 0) else {
+            panic!("expected the door to be blocked");
+        };
+        assert!(why.contains("wood"), "{why}");
     }
 }

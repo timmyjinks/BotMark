@@ -236,7 +236,9 @@ impl World {
     }
 
     /// Every natural tree trunk base within `radius` blocks horizontally of `center` and
-    /// `below..=above` blocks vertically: a log standing on something that isn't a log.
+    /// `below..=above` blocks vertically: a log standing on solid ground. Logs on other logs
+    /// are the trunk above its base; logs on leaves are branches of a big tree, up in the
+    /// canopy where nobody can stand beside them.
     pub fn find_trunks(
         &self,
         center: (i32, i32, i32),
@@ -277,7 +279,7 @@ impl World {
                             continue;
                         }
                         let below = Self::block_in(&chunks, x, y - 1, z);
-                        if !is_log(below) && has_collision(below) {
+                        if is_tree_ground(below) {
                             trunks.push((x, y, z));
                         }
                     }
@@ -370,6 +372,12 @@ pub fn is_log(state: u16) -> bool {
 
 pub fn is_leaves(state: u16) -> bool {
     LEAF_STATES.get(state as usize).copied().unwrap_or(false)
+}
+
+/// Whether a log standing on `state` is the base of a trunk: something solid that is
+/// neither more of the tree nor its leaves.
+fn is_tree_ground(state: u16) -> bool {
+    !is_log(state) && !is_leaves(state) && has_collision(state)
 }
 
 pub fn has_collision(state: u16) -> bool {
@@ -726,6 +734,22 @@ mod tests {
         );
         assert!((onto_slab.x + 0.5).abs() < 1e-9);
         assert!((onto_slab.y - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn branches_resting_on_leaves_are_not_trunks() {
+        let world = flat_world();
+        let log = pumpkin_data::Block::OAK_LOG.default_state.id.as_u16();
+        let leaves = pumpkin_data::Block::OAK_LEAVES.default_state.id.as_u16();
+        // A trunk from the ground up to y=69, with a leaf at (1, 68, 0) and a branch log on it.
+        for y in 64..70 {
+            world.set_block(0, y, 0, log);
+        }
+        world.set_block(1, 68, 0, leaves);
+        world.set_block(1, 69, 0, log);
+        // And a log floating in the air, as a cut-off trunk leaves behind.
+        world.set_block(3, 70, 0, log);
+        assert_eq!(world.find_trunks((0, 64, 0), 8, 8, 16), vec![(0, 64, 0)]);
     }
 
     #[test]

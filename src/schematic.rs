@@ -25,6 +25,11 @@ impl Facing {
         }
     }
 
+    /// The facing a name like `North` (as `{:?}` writes it) stands for.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| format!("{f:?}") == name)
+    }
+
     fn turned(self, quarters: u8) -> Self {
         Self::ALL[(self as usize + quarters as usize) % 4]
     }
@@ -54,6 +59,15 @@ pub enum Building {
     Storage,
     /// A fence round a field; laid out from the field, not by `plan`.
     FarmFence,
+}
+
+impl Building {
+    /// The building a name like `House` (as `{:?}` writes it) stands for.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::House, Self::Workshop, Self::Storage, Self::FarmFence]
+            .into_iter()
+            .find(|b| format!("{b:?}") == name)
+    }
 }
 
 /// Where a plan stands and which way it is turned, so the plans are written once, with the
