@@ -10,8 +10,10 @@ use pumpkin_protocol::java::client::login::{
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CChunkBatchEnd, CChunkData, CCombatDeath, CEntityStatus, CEntityVelocity, CKeepAlive, CLogin,
     CMultiBlockUpdate, CPlayDisconnect, CPlayerPosition, CPlayerSpawnPosition, CRespawn, CSetContainerContent,
-    CSetContainerSlot, CSetHealth, CSetPlayerInventory, CSetSelectedSlot, CUnloadChunk,
+    CCloseContainer, COpenScreen, CSetContainerSlot, CSetHealth, CSetPlayerInventory,
+    CSetSelectedSlot, CUnloadChunk,
 };
+use pumpkin_protocol::codec::item_stack_seralizer::OptionalItemStackHash;
 use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
 use pumpkin_protocol::java::packet_encoder::TCPNetworkEncoder;
 use pumpkin_protocol::java::server::config::{SAcknowledgeFinishConfig, SConfigPong, SKnownPacks};
@@ -21,7 +23,7 @@ use pumpkin_protocol::java::server::login::{SEncryptionResponse, SLoginAcknowled
 use pumpkin_protocol::java::server::play::{
     FLAG_HORIZONTAL_COLLISION, FLAG_ON_GROUND, SChatMessage, SChunkBatch, SClientCommand, SConfirmTeleport, SKeepAlive, SPlayerAction, SPlayerLoaded,
     SPlayerPosition, SPlayerPositionRotation, SPlayerRotation, SSetHeldItem, SSetPlayerGround, SSwingArm,
-    SUseItemOn, Status,
+    SClickSlot, SCloseContainer, SUseItem, SUseItemOn, SlotActionType, Status,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::ser::NetworkWriteExt;
@@ -52,7 +54,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::agent::{Action, Agent, Senses};
+use crate::agent::{Action, Agent, ClickMode, Senses};
 use crate::inventory::Inventory;
 use crate::world::{self, World};
 use crate::{Args, Behavior};
@@ -142,6 +144,8 @@ pub struct Client {
     message_count: AtomicU32,
     is_loaded: AtomicBool,
     pub is_dead: AtomicBool,
+    /// Food level out of 20, from the server's health updates.
+    food: AtomicU32,
     swing_cooldown: AtomicU32,
 
     // Position & Physics
@@ -188,6 +192,8 @@ pub struct Client {
     pub inventory: std::sync::Mutex<Inventory>,
     /// The colony brain, in colony mode.
     agent: std::sync::Mutex<Option<Agent>>,
+    /// The in-game username we joined with.
+    name: std::sync::Mutex<String>,
     /// Block change sequence number for digging and placing.
     sequence: AtomicI32,
 }
@@ -211,6 +217,7 @@ impl Client {
             closed: AtomicBool::new(false),
             is_loaded: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
+            food: AtomicU32::new(20),
             close_interrupt: Arc::new(Notify::new()),
             pending_compression: AtomicCell::new(None),
 
@@ -259,6 +266,7 @@ impl Client {
             held_chunks: std::sync::Mutex::new(HashSet::new()),
             inventory: std::sync::Mutex::new(Inventory::default()),
             agent: std::sync::Mutex::new(None),
+            name: std::sync::Mutex::new(String::new()),
             sequence: AtomicI32::new(0),
         }
     }
@@ -313,10 +321,15 @@ impl Client {
                 match packet_result {
                     Ok(packet) => Some(packet),
                     Err(err) => {
-                        if !matches!(err, PacketDecodeError::ConnectionClosed) {
-                            log::warn!("Failed to decode packet from server: {err}");
-                            self.close().await;
+                        if matches!(err, PacketDecodeError::ConnectionClosed) {
+                            // Without a kick message: the server timed us out, or went away.
+                            if !self.closed.load(Ordering::Relaxed) {
+                                log::error!("{} lost its connection: the server closed it without a reason", self.bot_name());
+                            }
+                        } else {
+                            log::warn!("{} failed to decode a packet from the server: {err}", self.bot_name());
                         }
+                        self.close().await;
                         None
                     }
                 }
@@ -474,19 +487,31 @@ impl Client {
         let in_water = self
             .world
             .is_liquid(x.floor() as i32, (y + 0.4).floor() as i32, z.floor() as i32);
+        let started = std::time::Instant::now();
         let actions = {
             let inventory = self.inventory.lock().unwrap().clone();
             let mut agent = self.agent.lock().unwrap();
-            agent.get_or_insert_with(Agent::new).tick(&Senses {
+            agent
+                .get_or_insert_with(|| {
+                    let name = self.name.lock().unwrap().clone();
+                    if name.is_empty() { Agent::new() } else { Agent::named(name) }
+                })
+                .tick(&Senses {
                 world: &self.world,
                 pos: (x, y, z),
                 on_ground,
                 in_water,
                 horizontal_collision: self.horizontal_collision.load(Ordering::Relaxed),
                 inventory: &inventory,
+                food: self.food.load(Ordering::Relaxed),
             })
         };
 
+        let took = started.elapsed();
+        if took > SLOW_TICK {
+            let task = self.agent.lock().unwrap().as_ref().map(|a| format!("{:?}", a.task)).unwrap_or_default();
+            log::warn!("{}'s tick took {} ms ({task}); ticks this slow hold up the others' keep-alives", self.bot_name(), took.as_millis());
+        }
         let jump_cooldown = self.jump_cooldown.load(Ordering::Relaxed);
         if jump_cooldown > 0 {
             self.jump_cooldown.store(jump_cooldown - 1, Ordering::Relaxed);
@@ -529,11 +554,24 @@ impl Client {
                     self.inventory.lock().unwrap().selected = slot;
                     self.send_packet(&SSetHeldItem { slot: slot as i16 }).await;
                 }
-                Action::Place {
+                Action::UseOn {
                     against,
                     face,
                     cursor,
+                    yaw,
                 } => {
+                    if let Some(yaw) = yaw {
+                        // Stairs and doors face the way we look, so turn there first.
+                        self.current_yaw.store(yaw);
+                        self.last_sent_yaw.store(yaw);
+                        self.send_packet(&SPlayerRotation {
+                            yaw,
+                            pitch: self.current_pitch.load(),
+                            ground: on_ground,
+                            horizontal_collision: false,
+                        })
+                        .await;
+                    }
                     let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                     self.send_packet(&SUseItemOn {
                         hand: VarInt(0),
@@ -543,6 +581,47 @@ impl Client {
                         inside_block: false,
                         is_against_world_border: false,
                         sequence: VarInt(sequence),
+                    })
+                    .await;
+                }
+                Action::UseItem => {
+                    let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.send_packet(&SUseItem {
+                        hand: VarInt(0),
+                        sequence: VarInt(sequence),
+                        yaw: self.current_yaw.load(),
+                        pitch: self.current_pitch.load(),
+                    })
+                    .await;
+                }
+                Action::Click {
+                    window,
+                    state_id,
+                    slot,
+                    button,
+                    mode,
+                } => {
+                    self.send_packet(&SClickSlot {
+                        sync_id: VarInt(window),
+                        revision: VarInt(state_id),
+                        slot,
+                        button,
+                        mode: match mode {
+                            ClickMode::Pickup => SlotActionType::Pickup,
+                            ClickMode::QuickMove => SlotActionType::QuickMove,
+                            ClickMode::Swap => SlotActionType::Swap,
+                            ClickMode::Throw => SlotActionType::Throw,
+                        },
+                        length_of_array: VarInt(0),
+                        array_of_changed_slots: Vec::new(),
+                        carried_item: OptionalItemStackHash(None),
+                    })
+                    .await;
+                }
+                Action::CloseWindow(window) => {
+                    self.inventory.lock().unwrap().open = None;
+                    self.send_packet(&SCloseContainer {
+                        window_id: VarInt(window),
                     })
                     .await;
                 }
@@ -860,6 +939,7 @@ impl Client {
     }
 
     pub async fn join_server(&self, address: SocketAddr, name: String) {
+        self.name.lock().unwrap().clone_from(&name);
         self.send_packet(&SHandShake {
             protocol_version: VarInt(version().protocol_version()),
             server_address: address.ip().to_string().into_boxed_str(),
@@ -950,7 +1030,7 @@ impl Client {
                 }
             }
             id if id == CLoginDisconnect::to_id(version()) => {
-                log::error!("Kicking in Login State");
+                self.kicked("login", &packet.payload);
                 self.close().await;
             }
             id if id == CLoginSuccess::to_id(version()) => {
@@ -970,7 +1050,7 @@ impl Client {
         let mut bytebuf = &packet.payload[..];
         match packet.id {
             id if id == CConfigDisconnect::to_id(version()) => {
-                log::error!("Kicking in Config State");
+                self.kicked("config", &packet.payload);
                 self.close().await;
             }
             id if id == CKnownPacks::to_id(version()) => {
@@ -1071,6 +1151,8 @@ impl Client {
             }
             id if id == CSetHealth::to_id(version()) => {
                 let health = bytebuf.get_f32()?;
+                let food = bytebuf.get_var_int()?.0;
+                self.food.store(food.clamp(0, 20) as u32, Ordering::Relaxed);
                 if health <= 0.0 {
                     self.respawn().await;
                 } else {
@@ -1119,6 +1201,12 @@ impl Client {
                         .set_world_spawn(spawn.location.0.x, spawn.location.0.z);
                 }
             }
+            id if id == COpenScreen::to_id(version()) => {
+                self.read_inventory(&mut bytebuf, Inventory::read_open_screen);
+            }
+            id if id == CCloseContainer::to_id(version()) => {
+                self.inventory.lock().unwrap().open = None;
+            }
             id if id == CSetSelectedSlot::to_id(version()) => {
                 let slot = bytebuf.get_var_int()?.0;
                 self.inventory.lock().unwrap().selected = slot.clamp(0, 8) as usize;
@@ -1138,7 +1226,7 @@ impl Client {
                 self.world.read_section_update(&mut bytebuf)?;
             }
             id if id == CPlayDisconnect::to_id(version()) => {
-                log::error!("Kicking in Play State");
+                self.kicked("play", &packet.payload);
                 self.close().await;
             }
             _ => {}
@@ -1179,6 +1267,18 @@ impl Client {
         }
     }
 
+    fn bot_name(&self) -> String {
+        let name = self.name.lock().unwrap();
+        if name.is_empty() { "A bot".to_string() } else { name.clone() }
+    }
+
+    /// Logs why the server kicked this bot. The reason is a text component (NBT in play,
+    /// JSON before); its readable runs of text are enough to tell a timeout from a kick.
+    fn kicked(&self, state: &str, payload: &[u8]) {
+        let reason = readable_text(payload);
+        log::error!("{} was kicked by the server ({state}): {reason}", self.bot_name());
+    }
+
     pub async fn close(&self) {
         self.close_interrupt.notify_waiters();
         self.closed
@@ -1191,6 +1291,22 @@ impl Client {
             agent.leave();
         }
     }
+}
+
+/// A bot's tick taking longer than this blocks a runtime thread long enough to matter: the
+/// whole tick is 50 ms, and other bots' packets wait meanwhile.
+const SLOW_TICK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The runs of readable text in a packet: what a person would see of a kick message.
+fn readable_text(payload: &[u8]) -> String {
+    let text = String::from_utf8_lossy(payload);
+    let runs: Vec<&str> = text
+        .split(|c: char| c.is_control() || c == '\u{fffd}')
+        .map(str::trim)
+        .filter(|run| run.chars().filter(|c| c.is_alphanumeric()).count() >= 3)
+        .filter(|run| !["text", "translate", "with", "extra", "color", "fallback"].contains(run))
+        .collect();
+    if runs.is_empty() { "no reason given".to_string() } else { runs.join(" ") }
 }
 
 #[cfg(test)]
@@ -2337,5 +2453,86 @@ mod tests {
 
         client.close().await;
         let _ = proc_handle.await;
+    }
+
+    /// A farmer over a mock server: takes the hoe in hand, tills the soil from beside it, sees
+    /// the server's block update, then takes the seeds and plants the farmland. This is the
+    /// packet order Pumpkin needs: the held item is read from the selected hotbar slot when
+    /// `SUseItemOn` arrives, so the slot change must come first.
+    #[tokio::test]
+    async fn a_farmer_sends_hoe_then_seeds_packets() {
+        use crate::agent::Task;
+        use crate::colony::FarmJob;
+        use crate::inventory::Stack;
+        use pumpkin_data::Block;
+        use pumpkin_data::item::Item;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let world = Arc::new(world::flat_test_world());
+        let client = Arc::new(Client::with_world(connect.await.unwrap(), world.clone()));
+        client.connection_state.store(ConnectionState::Play);
+        let (server_reader, server_writer) = server_stream.into_split();
+        let mut server_decoder = TCPNetworkDecoder::new(BufReader::new(server_reader));
+        let mut server_encoder = TCPNetworkEncoder::new(BufWriter::new(server_writer));
+
+        let soil = (-10, 63, 0);
+        world.set_block(soil.0, soil.1, soil.2, Block::GRASS_BLOCK.default_state.id.as_u16());
+        client.current_x.store(-10.5);
+        client.current_y.store(64.0);
+        client.current_z.store(0.5);
+        {
+            let mut inventory = client.inventory.lock().unwrap();
+            inventory.set_hotbar(1, Stack { item: Item::STONE_HOE.id, count: 1 });
+            inventory.set_hotbar(2, Stack { item: Item::WHEAT_SEEDS.id, count: 4 });
+        }
+        let farm = |job| Task::Farm { job, dig: None, wait: 0, attempts: 0 };
+        *client.agent.lock().unwrap() = Some(Agent::at_work(farm(FarmJob::Till(soil))));
+
+        // The packets the bot sends, by kind, up to and including its use of an item on a block.
+        async fn until_use(decoder: &mut TCPNetworkDecoder<BufReader<tokio::net::tcp::OwnedReadHalf>>) -> (Vec<i16>, SUseItemOn) {
+            let mut slots = Vec::new();
+            loop {
+                let packet = tokio::time::timeout(std::time::Duration::from_secs(5), decoder.get_raw_packet()).await.unwrap().unwrap();
+                let mut payload = &packet.payload[..];
+                if packet.id == SSetHeldItem::to_id(version()) {
+                    slots.push(SSetHeldItem::read(&mut payload, &version()).unwrap().slot);
+                } else if packet.id == SUseItemOn::to_id(version()) {
+                    return (slots, SUseItemOn::read(&mut payload, &version()).unwrap());
+                }
+            }
+        }
+        for _ in 0..3 {
+            client.tick_colony().await;
+        }
+        let (slots, till) = until_use(&mut server_decoder).await;
+        assert_eq!(slots, [1], "the hoe goes in hand first");
+        assert_eq!((till.position.0.x, till.position.0.y, till.position.0.z), soil);
+        assert_eq!(till.face.0, 1, "the hoe is used on the top face");
+        assert_eq!(till.hand.0, 0);
+
+        // The server tills it and says so.
+        let update = CBlockUpdate::new(
+            BlockPos::new(soil.0, soil.1, soil.2),
+            VarInt(i32::from(Block::FARMLAND.default_state.id.as_u16())),
+        );
+        let mut buf = Vec::new();
+        Client::write_packet(&update, &mut buf).unwrap();
+        server_encoder.write_packet(buf.into()).await.unwrap();
+        server_encoder.flush().await.unwrap();
+        assert!(client.process_packets().await);
+        assert!(crate::colony::is_farmland(world.block(soil.0, soil.1, soil.2)));
+
+        client.agent.lock().unwrap().as_mut().unwrap().task = farm(FarmJob::Plant(soil));
+        for _ in 0..3 {
+            client.tick_colony().await;
+        }
+        let (slots, plant) = until_use(&mut server_decoder).await;
+        assert_eq!(slots, [2], "then the seeds");
+        assert_eq!((plant.position.0.x, plant.position.0.y, plant.position.0.z), soil);
+        assert_eq!(plant.face.0, 1);
+        assert!(plant.sequence.0 > till.sequence.0);
     }
 }

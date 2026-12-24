@@ -9,10 +9,17 @@ use tokio::{net::TcpStream, time::timeout};
 mod agent;
 mod bedrock;
 mod block_remap;
+mod chronicle;
+mod debuglog;
 mod client;
 mod colony;
 mod inventory;
+mod jobs;
 mod pathfind;
+mod recipes;
+mod roles;
+mod schematic;
+mod ui;
 mod world;
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,17 +78,35 @@ pub struct Args {
         help = "The server's spawn protection radius, which colony bots don't build or chop in. 0 if off or the bots are operators"
     )]
     pub spawn_protection: i32,
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        help = "Serve the colony control panel at this address, e.g. 127.0.0.1:8080 (colony behavior only)"
+    )]
+    pub ui: Option<SocketAddr>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "colony-log.jsonl",
+        alias = "colony_log",
+        help = "Append the colony's history (events, and a summary every minute) to this JSON-lines file; \"off\" to keep none (colony behavior only)"
+    )]
+    pub colony_log: String,
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "botmark-debug.log",
+        alias = "debug_log",
+        help = "Write BotMark's debug log (what each bot does, carries and fails at) to this file, started afresh each run; \"off\" for none"
+    )]
+    pub debug_log: String,
 }
 
 #[tokio::main]
 async fn main() {
-    // RUST_LOG=debug shows what each colony bot is up to.
-    simple_logger::SimpleLogger::new()
-        .with_level(log::LevelFilter::Info)
-        .env()
-        .init()
-        .unwrap();
     let args = Arc::new(Args::parse());
+    // The terminal shows info and up (RUST_LOG can change that); the debug file has the detail.
+    debuglog::init((args.debug_log != "off").then(|| std::path::Path::new(&args.debug_log)));
     let address = args.ip.parse::<SocketAddr>().unwrap();
     let bot_count = args.count;
     log::info!(
@@ -97,6 +122,9 @@ async fn main() {
     if args.bedrock {
         if args.behavior == Behavior::Colony {
             log::warn!("Colony behavior is only implemented for Java bots; Bedrock bots act at random");
+        }
+        if args.ui.is_some() {
+            log::warn!("The control panel is for Java colony bots; ignoring --ui");
         }
         for i in 0..bot_count {
             tokio::time::sleep(timeout_delay).await;
@@ -173,6 +201,9 @@ async fn main() {
             );
             return;
         }
+        if args.ui.is_some() && args.behavior != Behavior::Colony {
+            log::warn!("The control panel is for colony bots; ignoring --ui without --behavior colony");
+        }
         client::set_version(java_version);
         log::info!("Server is on Minecraft {java_version} (protocol {protocol})");
 
@@ -181,6 +212,15 @@ async fn main() {
                 log::warn!("Colony bots need physics to walk; ignoring --enable_physics false");
             }
             colony::Colony::shared().set_spawn_protection(args.spawn_protection);
+            if args.colony_log != "off" {
+                chronicle::open(
+                    std::path::Path::new(&args.colony_log),
+                    serde_json::json!({"server": args.ip, "bots": args.count, "version": java_version.to_string()}),
+                );
+            }
+            if let Some(ui) = args.ui {
+                join_handles.push(tokio::spawn(ui::serve(ui)));
+            }
             join_handles.push(tokio::spawn(async {
                 let colony = colony::Colony::shared();
                 let world = world::World::shared();
@@ -188,7 +228,16 @@ async fn main() {
                 let mut second = 0u64;
                 loop {
                     interval.tick().await;
+                    let started = std::time::Instant::now();
                     colony.plan(&world, second.is_multiple_of(5), second.is_multiple_of(10));
+                    let took = started.elapsed();
+                    if took > Duration::from_millis(50) {
+                        log::warn!("Colony planning took {} ms; bots wait on it meanwhile", took.as_millis());
+                    }
+                    debuglog::flush();
+                    if second.is_multiple_of(60) && colony.center().is_some() {
+                        chronicle::summary(colony.summary(&world));
+                    }
                     second += 1;
                 }
             }));
@@ -243,6 +292,8 @@ async fn main() {
     // Graceful shutdown on Ctrl+C
     tokio::signal::ctrl_c().await.unwrap();
     log::info!("Shutting down...");
+    chronicle::stop();
+    debuglog::flush();
 
     // Wait for all bot tasks to exit
     for handle in join_handles {

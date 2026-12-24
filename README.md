@@ -75,4 +75,26 @@ Here's a detailed breakdown of all available command-line arguments:
   - Example: `--enable_physics true`- **`--behavior <random/colony>` (Optional, Default: `random`):**
   - What bots do once they join. `random` walks, looks around and swings at random, as set by the flags above.
   - `colony` makes the bots work together on a town, like a life simulation: they find trees, chop them down in survival (taking as long as a player would), pick up the logs and build log houses around where the first bot spawned. Houses are laid out on level ground, nearest the town square first, and the town grows as long as there is wood. The random movement, rotation and swing flags are ignored, physics is always on, and a summary of the colony is logged every 10 seconds. Java only; works best with bots in survival mode.
+
+    **Roles:** Bots take on specialized roles to build and maintain the colony. Each bot starts as a lumberjack, then may switch to other roles based on the colony's needs:
+    - **Lumberjack:** Chops down trees and brings logs home for building materials.
+    - **Miner:** Digs down through stone blocks in the quarry to collect cobblestone.
+    - **Farmer:** Harvests wheat and collects seeds from grass to grow crops.
+    - **Crafter:** Makes tools and building materials at the crafting table.
+    - **Builder:** Builds houses, workshops, storage huts, and fences around the colony.
+    - **Hauler:** Carries goods from drop-off chests (depots near the quarry and farm) to the town-square stockpile (assigned once 8+ bots and a drop-off chest exist; count is n/8).
+
+    **Infrastructure:** The colony builds and maintains a town square at the first bot's spawn point, containing a stockpile (crafting table next to square chests) and drop-off chests. Building types include Houses (simple cottages), Workshops (houses with extra windows and 2 crafting tables for recipes), Storage huts (houses with 4 chests that join the stockpile), and a fence around the farm. Drop-off chests allow workers to deposit goods nearby (within 24 blocks) instead of traveling all the way to the stockpile; haulers periodically ferry these goods to the main stockpile.
+
+    **Logging:** Every 10 seconds, a `Colony:` summary line is logged showing: bot count and role breakdown; stockpile size (number of chests and free slots), and key materials (logs, planks, stairs, cobble, wheat, bread); trees felled, blocks mined, and crops harvested; crafted items; number of houses built; and current building progress (e.g., `building #1 5/12`). Set `RUST_LOG=debug` to see per-bot activity lines every few seconds (role, inventory, and current task).
+
   - Example: `./botmark --ip 127.0.0.1:25565 --count 25 --behavior colony --enable_spam_message false`
+- **`--ui <address>` (Optional, colony behavior only):**
+  - Serves a control panel in your browser at this address. It shows a live map of the colony with every bot and building; each bot's role, task, position, food and inventory; the stockpile; and building progress.
+  - From the panel you can pin a bot to a role (the planner then leaves it alone; pick "auto" to hand it back), set how many bots each role should have, and reorder role priority (roles higher up are filled first when there aren't enough bots for every target). Lumberjacks are always whoever is left over.
+  - Bind to `127.0.0.1` unless you trust your network: the panel has no login.
+  - Example: `./botmark --ip 127.0.0.1:25565 --count 25 --behavior colony --ui 127.0.0.1:8080`, then open http://127.0.0.1:8080/
+- **`--colony-log <path>` (Optional, Default: `colony-log.jsonl`, colony behavior only):**
+  - Appends the colony's history to this file, one JSON object per line, so it survives restarts: when BotMark starts and stops, the colony being founded, chests placed, quarries and fields laid out or extended, buildings laid out and finished, and a summary every minute (bots, average food, stockpile, trees felled, blocks mined, crops harvested, crafted items, building progress). Roles aren't recorded, since they change from moment to moment. The control panel shows the latest events, from earlier runs too. `off` keeps no log.
+  - It's a record, not a save file: a restarted colony doesn't load its state from it.
+  - Example: `jq -c 'select(.type == "summary") | [.time, .stats]' colony-log.jsonl`
