@@ -1385,7 +1385,8 @@ impl Agent {
         let target = job.step.pos;
         let state = senses.world.block(target.0, target.1, target.2);
         let done = match job.step.kind {
-            StepKind::Clear => is_open(state),
+            // Or the block it made way for is in: that one stays.
+            StepKind::Clear => is_open(state) || !colony.build_wanted(senses.world, job),
             StepKind::Place(..) => !is_open(state),
         };
         if done {

@@ -316,11 +316,22 @@ impl Plot {
             && z < self.origin.2 + self.style.size() + margin
     }
 
+    /// Whether one of the plan's steps is done. A plant is cleared to make way for a block of
+    /// the building or its scaffold: once that block stands there the clearing is over, or bots
+    /// would break what was just placed, over and over.
+    fn is_done(&self, step: &Step, view: &WorldView) -> bool {
+        step.is_done(view)
+            || step.kind == StepKind::Clear
+                && world::has_collision(view.block(step.pos.0, step.pos.1, step.pos.2))
+                && (self.scaffold.contains(&step.pos)
+                    || self.steps.iter().any(|s| s.pos == step.pos && s.material().is_some()))
+    }
+
     /// The steps still to do, the scaffold's among them: it goes up once only the roof rows out
     /// of reach from the floor are left, and comes down once they're in. Which of the two it is
     /// follows from what stands there, so a restart carries on where the last run stopped.
     fn pending(&self, view: &WorldView) -> Vec<Step> {
-        let mut pending: Vec<Step> = self.steps.iter().filter(|s| !s.is_done(view)).copied().collect();
+        let mut pending: Vec<Step> = self.steps.iter().filter(|s| !self.is_done(s, view)).copied().collect();
         if self.scaffold.is_empty() {
             return pending;
         }
@@ -1140,7 +1151,7 @@ impl Colony {
             .plots
             .iter()
             .map(|p| {
-                let done = p.steps.iter().filter(|s| s.is_done(&view)).count();
+                let done = p.steps.iter().filter(|s| p.is_done(s, &view)).count();
                 let (min, max) = p.steps.iter().fold(
                     ((p.origin.0, p.origin.2), (p.origin.0 + p.style.size() - 1, p.origin.2 + p.style.size() - 1)),
                     |((x0, z0), (x1, z1)), s| ((x0.min(s.pos.0), z0.min(s.pos.2)), (x1.max(s.pos.0), z1.max(s.pos.2))),
@@ -1585,6 +1596,14 @@ impl Colony {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether a building step still has to be done. A bot may hold on to one that no longer
+    /// does: a plant to clear where someone has since placed the block that goes there.
+    pub fn build_wanted(&self, world: &World, job: BuildJob) -> bool {
+        let state = self.state.lock().unwrap();
+        let view = world.view();
+        state.plots.iter().find(|p| p.number == job.plot).is_some_and(|p| p.pending(&view).contains(&job.step))
     }
 
     /// Whether any bot other than `bot` overlaps block `pos`.
@@ -2910,7 +2929,7 @@ fn log_report(state: &ColonyState, world: &World) {
         .iter()
         .filter(|p| !p.finished)
         .map(|p| {
-            let done = p.steps.iter().filter(|s| s.is_done(&view)).count();
+            let done = p.steps.iter().filter(|s| p.is_done(s, &view)).count();
             format!("#{} {}/{}", p.number, done, p.steps.len())
         })
         .collect();
@@ -5019,6 +5038,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn blocks_placed_where_a_plant_was_cleared_stay() {
+        let world = flat_test_world();
+        let (floor, front) = ((3, 64, 3), Facing::North);
+        for x in 0..HOUSE_SIZE {
+            for z in 0..HOUSE_SIZE {
+                world.set_block(floor.0 + x, floor.1, floor.2 + z, Block::POPPY.default_state.id.as_u16());
+            }
+        }
+        let colony = Colony::default();
+        colony.found((0, 64, 0));
+        let scaffold = schematic::scaffold(Style::Grid, Building::House, floor, front);
+        colony.state.lock().unwrap().plots.push(Plot {
+            number: 1,
+            kind: Building::House,
+            style: Style::Grid,
+            origin: floor,
+            steps: resumed_steps(&world.view(), Building::House, Style::Grid, floor, front),
+            scaffold: scaffold.clone(),
+            claims: Claims::default(),
+            finished: false,
+            resume: None,
+        });
+        let footing = Step { pos: (floor.0 + 1, floor.1, floor.2 + HOUSE_SIZE - 1), kind: StepKind::Clear };
+        let job = BuildJob { plot: 1, step: footing };
+        assert!(colony.build_wanted(&world, job), "the flower goes first");
+        // The footing goes in, and a scaffold block on the floor inside.
+        let cobble = Block::COBBLESTONE.default_state.id.as_u16();
+        for p in [footing.pos, scaffold[0]] {
+            world.set_block(p.0, p.1, p.2, cobble);
+            let step = Step { pos: p, kind: StepKind::Clear };
+            assert!(!colony.build_wanted(&world, BuildJob { plot: 1, step }), "{p:?} would be broken again");
+        }
+        world.set_block(footing.pos.0, footing.pos.1, footing.pos.2, Block::POPPY.default_state.id.as_u16());
+        world.set_block(scaffold[0].0, scaffold[0].1, scaffold[0].2, Block::POPPY.default_state.id.as_u16());
+
+        assert!(build_all(&world, &colony).is_empty());
+        let state = colony.state.lock().unwrap();
+        let view = world.view();
+        assert!(state.plots[0].pending(&view).is_empty());
+        assert!(scaffold.iter().all(|p| is_open(view.block(p.0, p.1, p.2))), "the scaffold is down again");
     }
 
     #[test]
