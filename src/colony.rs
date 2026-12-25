@@ -79,8 +79,9 @@ const QUARRY_SECTIONS: i32 = QUARRY_MAX_REACH / QUARRY_SPINE;
 const OLD_QUARRY_COLUMNS_SHOWN: usize = 6000;
 /// The most stockpile chests the square holds.
 const CHEST_SITES: usize = 4;
-/// A dry field goes within this many sites of the square when the ground allows.
-const DRY_FIELD_RING: i32 = 2;
+/// A dry field goes this many sites from the square when the ground allows: just past the
+/// first two rings of houses.
+const DRY_FIELD_RINGS: std::ops::RangeInclusive<i32> = 3..=4;
 /// A chest with fewer free slots than this counts as full.
 const CHEST_FULL: usize = 3;
 /// A drop-off chest needs this many used slots before a hauler makes the trip.
@@ -636,6 +637,14 @@ struct FurnaceSeen {
     at: Instant,
 }
 
+/// The columns from one corner to the other, both included.
+type Rect = ((i32, i32), (i32, i32));
+
+/// Whether two rectangles overlap or have at most `gap - 1` blocks between them.
+fn rects_within(a: Rect, b: Rect, gap: i32) -> bool {
+    a.0.0 - gap <= b.1.0 && b.0.0 <= a.1.0 + gap && a.0.1 - gap <= b.1.1 && b.0.1 <= a.1.1 + gap
+}
+
 impl ColonyState {
     /// Whether any block of the columns from `min` to `max` is in spawn protection.
     /// How many rings of sites the town has.
@@ -689,6 +698,29 @@ impl ColonyState {
                 let m = margin.max(1);
                 (-m..=m).any(|dx| (-m..=m).any(|dz| self.old_quarries.contains(&(x + dx, z + dz))))
             }
+    }
+
+    /// Whether the square or a building stands within `gap` blocks of the rectangle from `min`
+    /// to `max`.
+    fn has_building_near(&self, min: (i32, i32), max: (i32, i32), gap: i32) -> bool {
+        let near = |origin: Pos, size: i32| {
+            let far = (origin.0 + size - 1, origin.2 + size - 1);
+            rects_within(((origin.0, origin.2), far), (min, max), gap)
+        };
+        self.square.is_some_and(|s| near(s.origin, HOUSE_SIZE))
+            || self.plots.iter().any(|p| p.kind != Building::FarmFence && near(p.origin, p.style.size()))
+    }
+
+    /// Whether the rectangle from `min` to `max` is too close to the farm for a building,
+    /// counting a farm from an earlier run whose ground hasn't loaded yet.
+    fn crowds_farm(&self, min: (i32, i32), max: (i32, i32)) -> bool {
+        let near = |yard: Rect| rects_within(yard, (min, max), farm::FARM_GAP);
+        self.farm.as_ref().is_some_and(|f| f.is_near(min, max, farm::FARM_GAP))
+            || self.resume_farm.as_ref().is_some_and(|(water, soil)| {
+                // Without its soil on record, as far as it's looked for round its water.
+                near(farm::yard(soil).unwrap_or(((water.0 - 7, water.2 - 7), (water.0 + 7, water.2 + 7))))
+            })
+            || self.resume_plots.iter().chain(&self.resume_room).any(|&c| near(farm::plot_yard(c)))
     }
 
     fn stock(&self, material: Material) -> u32 {
@@ -3032,13 +3064,14 @@ fn free_sites(state: &ColonyState, center: Pos) -> Vec<((i32, i32), (i32, i32))>
             let far = (origin.0 + HOUSE_SIZE - 1, origin.1 + HOUSE_SIZE - 1);
             !state.protects(origin, far)
                 && !state.rejected_sites.contains_key(&origin)
+                // A little way from the farm, and off the places it may still grow into.
+                && !state.crowds_farm(origin, far)
                 // A block clear all round, which a town begun on an earlier, tighter layout
                 // of sites needs to keep a path between old buildings and new.
                 && !(0..HOUSE_SIZE).any(|dx| {
                     (0..HOUSE_SIZE).any(|dz| {
                         let (x, z) = (origin.0 + dx, origin.1 + dz);
-                        // Nor on the places the farm may still grow into.
-                        state.is_taken(x, z, 1) || state.farm.as_ref().is_some_and(|f| f.reserves(x, z, 0))
+                        state.is_taken(x, z, 1)
                     })
                 })
         })
@@ -3548,9 +3581,11 @@ fn quarry_column_trouble(
 }
 
 /// How far from the square to look for a shore.
-const SHORE_SEARCH: i32 = 40;
+const SHORE_SEARCH: i32 = 64;
 /// How far along the shore from a field's water its room to grow is counted.
 const SHORE_ROOM: i32 = 9;
+/// Soil blocks a field starts with.
+const FIELD: usize = 16;
 /// Soil blocks a shoreline needs before it counts as a field at all.
 const SHORE_MIN_SOIL: usize = 10;
 
@@ -3566,13 +3601,22 @@ struct Shore {
 /// Soil must sit at the water's own level (so water can reach it, within 4 blocks), be grass or
 /// dirt with room above for crops and sunlight, and be clear of spawn protection and other
 /// buildings. Larger stretches of land, with room for the field to grow along the shore, and
-/// bigger bodies of water score higher than a lone puddle or a cliff edge; distance from the square only breaks ties between similar shores.
+/// bigger bodies of water score higher than a lone puddle or a cliff edge; distance from the
+/// square only breaks ties between similar shores. Shores a little way out of town come first;
+/// water in town, or right by it, is for when there's nothing else.
 fn best_shore(state: &ColonyState, view: &WorldView, table: Pos) -> Option<Shore> {
+    let edge = farm::town_reach(state, table) + farm::FARM_GAP;
+    best_shore_beyond(state, view, table, edge, farm::FARM_GAP).or_else(|| best_shore_beyond(state, view, table, 0, 1))
+}
+
+/// The best field site at least `edge` blocks from the table, its fence `gap` from any building.
+fn best_shore_beyond(state: &ColonyState, view: &WorldView, table: Pos, edge: i32, gap: i32) -> Option<Shore> {
     let sy = table.1 - 1;
     let dist = |p: Pos| f64::from(((p.0 - table.0).pow(2) + (p.2 - table.2).pow(2)) as u32).sqrt();
     // Soil needs air or breakable plants above it, and a clear sky so the wheat gets light.
     let usable = |x: i32, y: i32, z: i32| {
-        is_tillable(view.block(x, y, z))
+        (x - table.0).abs().max((z - table.2).abs()) >= edge
+            && is_tillable(view.block(x, y, z))
             && is_clear_cover(view.block(x, y + 1, z))
             && is_open(view.block(x, y + 2, z))
             && is_open(view.block(x, y + 3, z))
@@ -3621,6 +3665,11 @@ fn best_shore(state: &ColonyState, view: &WorldView, table: Pos) -> Option<Shore
         let score = soil.len().min(24) as i32 * 4 + room.min(80) as i32 * 2 + body.min(16) - (dist(water) / 3.0) as i32;
         if best.as_ref().is_none_or(|b| score > b.score) {
             soil.sort_by_key(|&p| (p.0 - water.0).pow(2) + (p.2 - water.2).pow(2));
+            soil.truncate(FIELD);
+            // Its fence goes round the whole of it, so there may be no building in there.
+            if !farm::has_clear_yard(state, &soil, gap) {
+                continue;
+            }
             best = Some(Shore { water, soil, score });
         }
     }
@@ -3647,13 +3696,11 @@ fn farmland_around(view: &WorldView, water: Pos) -> Vec<Pos> {
 }
 
 fn lay_out_farm(state: &mut ColonyState, world: &World) {
-    const FIELD: usize = 16;
     let Some(square) = state.square else {
         return;
     };
     let view = world.view();
-    if let Some(Shore { water, mut soil, score }) = best_shore(state, &view, square.table) {
-        soil.truncate(FIELD);
+    if let Some(Shore { water, soil, score }) = best_shore(state, &view, square.table) {
         chronicle::event_with(
             "farm_laid_out",
             format!("Laying out a field of {} by the water at {} {} {} (score {score})", soil.len(), water.0, water.1, water.2),
@@ -3674,9 +3721,9 @@ fn lay_out_farm(state: &mut ColonyState, world: &World) {
     }
     // No water nearby: a dry field on a free site, where wheat grows slower but still grows.
     let center = state.center.unwrap_or(square.table);
-    // Near the square first, even if the ground there is a little less level.
+    // Just out of town first, even if the ground there is a little less level.
     let sites = free_sites(state, center);
-    let near = |&((gx, gz), _): &((i32, i32), (i32, i32))| gx.abs().max(gz.abs()) <= DRY_FIELD_RING;
+    let near = |&((gx, gz), _): &((i32, i32), (i32, i32))| DRY_FIELD_RINGS.contains(&gx.abs().max(gz.abs()));
     let mut candidates = Vec::new();
     for (only_near, max_step) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
         for site in sites.iter().filter(|site| !only_near || near(site)) {

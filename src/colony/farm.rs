@@ -18,6 +18,9 @@ const PLOT_CROPS: usize = 80;
 const BOTS_PER_PLOT: usize = 5;
 /// Soil the starter field begins with, and gains each time it grows.
 const STARTER_STEP: usize = 16;
+/// Blocks kept clear between the farm's fence and the town's buildings: the farm stands a
+/// little way out of town, and the town doesn't close in on it.
+pub(super) const FARM_GAP: i32 = 6;
 /// A plot's site may need at most this many blocks dug off or filled in.
 const MAX_MOVED: u32 = 20;
 /// How far beyond the last building the first plot may lie.
@@ -122,6 +125,13 @@ impl Farm {
             })
     }
 
+    /// Whether the rectangle from `min` to `max` comes within `gap` blocks of the farm: the
+    /// ground its fences go round, whether soil or not, and the plots still to come.
+    pub fn is_near(&self, min: (i32, i32), max: (i32, i32), gap: i32) -> bool {
+        yard(&self.soil).is_some_and(|y| rects_within(y, (min, max), gap))
+            || self.plots.iter().chain(&self.room).any(|&c| rects_within(plot_yard(c), (min, max), gap))
+    }
+
     /// Whether a column is on a plot still to come, its fence line included.
     pub fn reserves(&self, x: i32, z: i32, margin: i32) -> bool {
         on_plots(&self.room, x, z, margin + 1)
@@ -175,6 +185,29 @@ fn bounds(blocks: &[Pos]) -> Option<((i32, i32), (i32, i32))> {
     Some(blocks.iter().fold(((first.0, first.2), (first.0, first.2)), |(min, max), p| {
         ((min.0.min(p.0), min.1.min(p.2)), (max.0.max(p.0), max.1.max(p.2)))
     }))
+}
+
+/// The rectangle a field's fence encloses, the fence included.
+pub(super) fn yard(soil: &[Pos]) -> Option<Rect> {
+    bounds(soil).map(|(min, max)| ((min.0 - 1, min.1 - 1), (max.0 + 1, max.1 + 1)))
+}
+
+/// The ground of the plot round `center`, its fence line included.
+pub(super) fn plot_yard((x, _, z): Pos) -> Rect {
+    let r = PLOT_REACH + 1;
+    ((x - r, z - r), (x + r, z + r))
+}
+
+/// Whether a starter field of this soil could be fenced: nothing the town has built within
+/// `gap` of its fence, no plot of the grid on its ground, and no way into the quarry.
+pub(super) fn has_clear_yard(state: &ColonyState, soil: &[Pos], gap: i32) -> bool {
+    let Some(yard) = yard(soil) else { return true };
+    let floor = soil.iter().map(|s| s.1).min().unwrap_or(0);
+    let on_yard = |x: i32, z: i32| rects_within(yard, ((x, z), (x, z)), 0);
+    !state.has_building_near(yard.0, yard.1, gap)
+        && !state.farm.as_ref().is_some_and(|f| f.plots.iter().chain(&f.room).any(|&c| rects_within(plot_yard(c), yard, 0)))
+        // Its tunnels run far below; only the top of the staircase is in the way.
+        && !state.quarry.as_ref().is_some_and(|q| q.steps.iter().any(|s| s.1 >= floor && on_yard(s.0, s.2)))
 }
 
 /// Still water, which a bucket can take: not a flowing edge.
@@ -249,7 +282,7 @@ struct Survey<'a> {
     view: &'a WorldView<'a>,
     center_y: i32,
     heights: HashMap<(i32, i32), Option<i32>>,
-    /// Columns on or beside what the town has built or dug, but for the plots' own fences.
+    /// Columns on or near what the town has built or dug, but for the plots' own fences.
     taken: HashSet<(i32, i32)>,
     chests: HashSet<(i32, i32)>,
 }
@@ -260,18 +293,18 @@ impl<'a> Survey<'a> {
         let mut take = |min: (i32, i32), max: (i32, i32)| {
             taken.extend((min.0..=max.0).flat_map(|x| (min.1..=max.1).map(move |z| (x, z))));
         };
-        let around = |(x, z): (i32, i32), size: i32| ((x - 1, z - 1), (x + size, z + size));
+        let around = |(x, z): (i32, i32), size: i32, gap: i32| ((x - gap, z - gap), (x + size - 1 + gap, z + size - 1 + gap));
         if let Some(square) = state.square {
-            let (min, max) = around((square.origin.0, square.origin.2), HOUSE_SIZE);
+            let (min, max) = around((square.origin.0, square.origin.2), HOUSE_SIZE, FARM_GAP);
             take(min, max);
         }
         for plot in state.plots.iter().filter(|p| p.kind != Building::FarmFence) {
-            let (min, max) = around((plot.origin.0, plot.origin.2), plot.style.size());
+            let (min, max) = around((plot.origin.0, plot.origin.2), plot.style.size(), FARM_GAP);
             take(min, max);
         }
         let quarry: HashSet<(i32, i32)> = state.quarry.iter().flat_map(|q| &q.steps).map(|p| (p.0, p.2)).collect();
         for &column in quarry.iter().chain(&state.old_quarries) {
-            let (min, max) = around(column, 1);
+            let (min, max) = around(column, 1, 1);
             take(min, max);
         }
         // The starter field with its fence, and a path outside it.
@@ -336,7 +369,7 @@ impl<'a> Survey<'a> {
 
 /// How far the town's buildings reach from its square, counting two rings of sites as built
 /// however young the town is.
-fn town_reach(state: &ColonyState, table: Pos) -> i32 {
+pub(super) fn town_reach(state: &ColonyState, table: Pos) -> i32 {
     state
         .plots
         .iter()
@@ -378,7 +411,7 @@ fn next_plot(state: &ColonyState, view: &WorldView, table: Pos) -> Option<(Pos, 
         let room = around(&mut survey, site);
         return Some((site, room));
     }
-    let near = town_reach(state, table) + PLOT_REACH + 3;
+    let near = town_reach(state, table) + FARM_GAP + PLOT_REACH + 2;
     let far = near + GRID_SEARCH;
     let mut sites: Vec<(Pos, u32)> = (-far..=far)
         .step_by(4)
@@ -465,13 +498,25 @@ fn extend_starter(state: &ColonyState, view: &WorldView) -> Vec<Pos> {
             && !state.protects((x, z), (x, z))
             && is_hydrated(view, p)
     };
+    // The fence is a rectangle round all of the soil, so that is what must stay clear of the
+    // town, not just the new soil. A field that is close to it already keeps a path at least.
+    let gap = if has_clear_yard(state, &farm.soil, FARM_GAP) { FARM_GAP } else { 1 };
+    let mut soil = farm.soil.clone();
+    let mut fits = |p: Pos| {
+        soil.push(p);
+        let fits = has_clear_yard(state, &soil, gap);
+        if !fits {
+            soil.pop();
+        }
+        fits
+    };
     let mut seen: HashSet<Pos> = farm.soil.iter().copied().collect();
     let mut queue: VecDeque<Pos> = farm.soil.iter().copied().collect();
     let mut added = Vec::new();
     while let Some((x, y, z)) = queue.pop_front() {
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
             let p = (x + dx, y, z + dz);
-            if seen.insert(p) && usable(p) {
+            if seen.insert(p) && usable(p) && fits(p) {
                 added.push(p);
                 queue.push_back(p);
                 if added.len() == STARTER_STEP {
@@ -702,8 +747,11 @@ fn fence_posts(state: &ColonyState, view: &WorldView, table: Pos) -> Vec<Pos> {
         open.extend(outer.into_iter().find_map(gate));
     }
     posts.extend(line.into_iter().filter(|p| !open.contains(&(p.0, p.2))));
-    // Nor over a drop-off chest's site, which the crafter may not have filled yet, nor on soil.
-    posts.retain(|p| !is_chest(p.0, p.2) && !farm.covers(p.0, p.2, 0));
+    // Nor over a drop-off chest's site, which the crafter may not have filled yet, nor on soil,
+    // nor in or against a building: earlier versions let the two overlap.
+    posts.retain(|p| {
+        !is_chest(p.0, p.2) && !farm.covers(p.0, p.2, 0) && !state.has_building_near((p.0, p.2), (p.0, p.2), 1)
+    });
     posts.sort_unstable();
     posts.dedup();
     posts

@@ -493,3 +493,109 @@ fn a_farmer_a_plot_as_far_as_the_town_can_spare_them() {
     };
     assert_eq!([farmers(0), farmers(3), farmers(4), farmers(9)], [2, 3, 4, 4]);
 }
+
+/// A finished house with its corner at `origin`.
+fn house_at(number: u32, (x, z): (i32, i32)) -> Plot {
+    Plot {
+        number,
+        kind: Building::House,
+        style: Style::Grid,
+        origin: (x, 64, z),
+        steps: Vec::new(),
+        scaffold: Vec::new(),
+        claims: Claims::default(),
+        finished: true,
+        resume: None,
+    }
+}
+
+/// Whether any of these blocks stands on a building, or right beside one.
+fn on_buildings(state: &ColonyState, posts: &[Pos]) -> bool {
+    posts.iter().any(|p| state.is_built_on(p.0, p.2, 1))
+}
+
+/// An L of soil round the corner of a pond, and a house in the crook of it: clear of the soil,
+/// but inside the rectangle the fence takes.
+fn crooked_field() -> (World, ColonyState, Pos) {
+    let table = (0, 64, 0);
+    let soil: Vec<Pos> = (40..60).map(|x| (x, 63, 40)).chain((41..60).map(|z| (40, 63, z))).collect();
+    let state = ColonyState {
+        square: Some(Square { origin: (-4, 64, -4), table, chest_sites: [(-2, 64, -2); 4] }),
+        center: Some(table),
+        farm: Some(Farm::new(soil)),
+        ..ColonyState::default()
+    };
+    (meadow(), state, table)
+}
+
+#[test]
+fn no_building_goes_inside_the_fields_fence_or_close_by() {
+    let (_, state, table) = crooked_field();
+    let sites = free_sites(&state, table);
+    assert!(!sites.is_empty());
+    for (_, (x, z)) in sites {
+        let apart = (39 - (x + HOUSE_SIZE - 1)).max(x - 60).max(39 - (z + HOUSE_SIZE - 1)).max(z - 60);
+        assert!(apart > FARM_GAP, "a site at {x} {z}, {apart} from the fence");
+    }
+}
+
+#[test]
+fn a_field_awaiting_its_chunks_keeps_buildings_off() {
+    let (_, mut state, table) = crooked_field();
+    let with_farm = free_sites(&state, table);
+    let soil = state.farm.take().unwrap().soil;
+    state.resume_farm = Some(((39, 63, 39), soil));
+    assert_eq!(free_sites(&state, table), with_farm);
+}
+
+#[test]
+fn a_fence_leaves_out_a_building_already_in_its_way() {
+    let (world, mut state, table) = crooked_field();
+    // One across the fence's far side, as a town from an earlier version may have it.
+    state.plots.push(house_at(1, (48, 56)));
+    let posts = fence_posts(&state, &world.view(), table);
+    assert!(posts.len() > 40, "{}", posts.len());
+    assert!(!on_buildings(&state, &posts));
+}
+
+#[test]
+fn the_field_does_not_grow_its_fence_round_a_building() {
+    let world = meadow();
+    // A shore to grow along both ways, and a house set back from one end of it.
+    pond(&world, 30..70, 36..40);
+    let soil: Vec<Pos> = (48..56).flat_map(|x| (40..42).map(move |z| (x, 63, z))).collect();
+    let mut state = ColonyState { farm: Some(Farm::new(soil)), ..ColonyState::default() };
+    state.plots.push(house_at(1, (60, 44)));
+    for _ in 0..8 {
+        let added = extend_starter(&state, &world.view());
+        state.farm.as_mut().unwrap().soil.extend(added);
+    }
+    let soil = &state.farm.as_ref().unwrap().soil;
+    assert!(soil.len() >= 48, "it still grows the other way: {}", soil.len());
+    let (min, max) = bounds(soil).unwrap();
+    assert!(max.0 + 1 < 60 || max.1 + 1 < 44, "the fence {min:?} to {max:?} takes in the house");
+}
+
+#[test]
+fn the_farm_starts_a_little_way_out_of_town() {
+    let world = meadow();
+    // Water in the middle of town, and as good a pond farther out.
+    pond(&world, 14..20, -4..4);
+    pond(&world, -48..-42, -4..4);
+    let colony = colony_with_stockpile(&world, 1);
+    let state = colony.state.lock().unwrap();
+    let table = state.square.unwrap().table;
+    let out = |p: &Pos| (p.0 - table.0).abs().max((p.2 - table.2).abs());
+    let soil = &state.farm.as_ref().unwrap().soil;
+    assert!(soil.iter().all(|p| out(p) >= town_reach(&state, table) + FARM_GAP), "{soil:?}");
+}
+
+#[test]
+fn water_in_town_will_do_when_there_is_no_other() {
+    let world = meadow();
+    pond(&world, 14..20, -4..4);
+    let colony = colony_with_stockpile(&world, 1);
+    let state = colony.state.lock().unwrap();
+    let soil = &state.farm.as_ref().unwrap().soil;
+    assert!(soil.iter().all(|&s| is_hydrated(&world.view(), s)));
+}
