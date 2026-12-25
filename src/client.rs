@@ -540,6 +540,12 @@ impl Client {
                         self.jump_cooldown.store(5, Ordering::Relaxed);
                     }
                 }
+                Action::Sink => {
+                    if in_water {
+                        // Like holding sneak in water. It outweighs the lift in `tick_physics`.
+                        self.velocity_y.store(self.velocity_y.load() - 0.04);
+                    }
+                }
                 Action::Look { yaw, pitch } => self.turn_towards(yaw, pitch),
                 Action::StartDig { pos, face } => {
                     self.send_block_action(Status::StartedDigging, pos, face)
@@ -591,6 +597,29 @@ impl Client {
                         sequence: VarInt(sequence),
                         yaw: self.current_yaw.load(),
                         pitch: self.current_pitch.load(),
+                    })
+                    .await;
+                }
+                Action::UseAimed { yaw, pitch } => {
+                    // Turn there at once: the server follows this look to what the item is
+                    // used on, and older ones take it from the last rotation sent.
+                    self.current_yaw.store(yaw);
+                    self.current_pitch.store(pitch);
+                    self.last_sent_yaw.store(yaw);
+                    self.last_sent_pitch.store(pitch);
+                    self.send_packet(&SPlayerRotation {
+                        yaw,
+                        pitch,
+                        ground: on_ground,
+                        horizontal_collision: false,
+                    })
+                    .await;
+                    let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.send_packet(&SUseItem {
+                        hand: VarInt(0),
+                        sequence: VarInt(sequence),
+                        yaw,
+                        pitch,
                     })
                     .await;
                 }
@@ -2534,5 +2563,67 @@ mod tests {
         assert_eq!((plant.position.0.x, plant.position.0.y, plant.position.0.z), soil);
         assert_eq!(plant.face.0, 1);
         assert!(plant.sequence.0 > till.sequence.0);
+    }
+
+    /// A farmer over a mock server fills its bucket: the server follows the look in `SUseItem`
+    /// to the water, so the bucket is in hand and the head turned all the way before it's used.
+    #[tokio::test]
+    async fn a_farmer_looks_at_the_water_before_using_the_bucket() {
+        use crate::agent::Task;
+        use crate::colony::FarmJob;
+        use crate::inventory::Stack;
+        use pumpkin_data::Block;
+        use pumpkin_data::item::Item;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let world = Arc::new(world::flat_test_world());
+        let client = Arc::new(Client::with_world(connect.await.unwrap(), world.clone()));
+        client.connection_state.store(ConnectionState::Play);
+        let (server_reader, _server_writer) = server_stream.into_split();
+        let mut decoder = TCPNetworkDecoder::new(BufReader::new(server_reader));
+
+        let (water, hole) = ((-9, 63, 0), (-11, 63, 0));
+        world.set_block(water.0, water.1, water.2, Block::WATER.default_state.id.as_u16());
+        world.set_block(hole.0, hole.1, hole.2, 0);
+        client.current_x.store(-9.5);
+        client.current_y.store(64.0);
+        client.current_z.store(0.5);
+        // Looking the wrong way, further round than a head turns in a tick.
+        client.current_yaw.store(90.0);
+        client.current_pitch.store(-60.0);
+
+        for (job, item) in [(FarmJob::FillBucket(water), Item::BUCKET.id), (FarmJob::PlaceWater(hole), Item::WATER_BUCKET.id)] {
+            {
+                let mut inventory = client.inventory.lock().unwrap();
+                inventory.set_hotbar(2, Stack { item, count: 1 });
+                inventory.selected = 0;
+            }
+            // Beside whichever block it is.
+            client.current_x.store(f64::from(job.soil().0) - 0.5);
+            *client.agent.lock().unwrap() = Some(Agent::at_work(Task::Farm { job, dig: None, wait: 0, attempts: 0 }));
+            for _ in 0..8 {
+                client.tick_colony().await;
+            }
+            let (mut slot, mut turned) = (None, None);
+            let used = loop {
+                let packet = tokio::time::timeout(std::time::Duration::from_secs(5), decoder.get_raw_packet()).await.unwrap().unwrap();
+                let mut payload = &packet.payload[..];
+                if packet.id == SSetHeldItem::to_id(version()) {
+                    slot = Some(SSetHeldItem::read(&mut payload, &version()).unwrap().slot);
+                } else if packet.id == SPlayerRotation::to_id(version()) {
+                    let look = SPlayerRotation::read(&mut payload, &version()).unwrap();
+                    turned = Some((look.yaw, look.pitch));
+                } else if packet.id == SUseItem::to_id(version()) {
+                    break SUseItem::read(&mut payload, &version()).unwrap();
+                }
+            };
+            assert_eq!(slot, Some(2), "the bucket goes in hand first");
+            assert_eq!(turned, Some((used.yaw, used.pitch)), "the head is turned before the bucket is used");
+            // East (yaw -90) and down at the water or the hole.
+            assert!((used.yaw + 90.0).abs() < 1.0 && used.pitch > 40.0, "{} {}", used.yaw, used.pitch);
+        }
     }
 }

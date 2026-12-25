@@ -54,6 +54,8 @@ pub enum Material {
     Torch,
     Furnace,
     Bucket,
+    WaterBucket,
+    Dirt,
     IronDoor,
     /// A pickaxe good enough for iron and copper ore: stone or better.
     StonePickaxe,
@@ -149,6 +151,8 @@ impl Material {
             Self::Torch => item == Item::TORCH.id,
             Self::Furnace => item == Item::FURNACE.id,
             Self::Bucket => item == Item::BUCKET.id,
+            Self::WaterBucket => item == Item::WATER_BUCKET.id,
+            Self::Dirt => item == Item::DIRT.id,
             Self::IronDoor => item == Item::IRON_DOOR.id,
         }
     }

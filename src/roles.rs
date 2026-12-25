@@ -7,7 +7,7 @@
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockStateId};
 
-use crate::agent::{Agent, Errand, FurnaceLoad, Senses, Stage, Task, material_of};
+use crate::agent::{Agent, Errand, FurnaceLoad, Senses, Stage, Task, kept_slots, material_of};
 use crate::colony::{Colony, FarmJob, Role, StepKind, is_any_air};
 use crate::inventory::Inventory;
 use crate::jobs::{self, JobKind, WorkType};
@@ -71,6 +71,7 @@ pub(crate) fn is_useful(item: u16) -> bool {
         Torch,
         Furnace,
         Bucket,
+        WaterBucket,
         IronDoor,
     ]
     .iter()
@@ -91,7 +92,13 @@ fn keep_for(role: Role) -> Vec<(Material, u32)> {
         keep.push((tool, 1));
     }
     match role {
-        Role::Farmer => keep.push((Material::Seeds, 64)),
+        // A bucket each, for the plots' water, and what dirt a plot's dips still need.
+        Role::Farmer => keep.extend([
+            (Material::Seeds, 64),
+            (Material::Bucket, 1),
+            (Material::WaterBucket, 1),
+            (Material::Dirt, 64),
+        ]),
         Role::Lumberjack => keep.push((Material::Sapling, 8)),
         // The crafter keeps its raw materials, and hands over the bread it bakes.
         // Planks too: they're what stairs and doors are made from, so handing them over only
@@ -155,8 +162,21 @@ fn carries_foreign_goods(inventory: &Inventory, role: Role) -> bool {
         (Material::WoodenDoor, 0),
         (Material::CraftingTable, 0),
         (Material::Chest, 0),
+        (Material::Bucket, 0),
+        (Material::WaterBucket, 0),
     ];
-    loose.iter().any(|&(m, slack)| has(inventory, m) > kept(&keep, m) + slack) || carries_spare_tools(inventory, role, None)
+    // Only whole stacks are handed in, so only what's in stacks we don't keep counts. Two buckets
+    // in one pocket, say, would otherwise bring the bot back to the chest again and again.
+    let kept_slots = kept_slots(inventory, &keep);
+    let spare = |m: Material| -> u32 {
+        inventory
+            .slots_with(|i| m.matches(i))
+            .into_iter()
+            .filter(|slot| !kept_slots.contains(slot))
+            .map(|slot| u32::from(inventory.slot(slot).count))
+            .sum()
+    };
+    loose.iter().any(|&(m, slack)| spare(m) > slack) || carries_spare_tools(inventory, role, None)
 }
 
 /// Whether a bot holds tools beyond the one for its own job and `also`, the one its current
@@ -240,12 +260,9 @@ impl Agent {
 
     fn deliver_keeping(&mut self, senses: &Senses, use_depots: bool, keep: Vec<(Material, u32)>) -> Option<Task> {
         let inventory = senses.inventory;
-        let kept: u32 = keep
-            .iter()
-            .map(|&(m, n)| inventory.count(|i| m.matches(i)).min(n.max(64)))
-            .sum();
-        let carried = inventory.count(|_| true);
-        if carried <= kept {
+        // Whole stacks go in, so with nothing but stacks we keep there's nothing to hand in.
+        let kept = kept_slots(inventory, &keep);
+        if inventory.slots_with(|_| true).iter().all(|slot| kept.contains(slot)) {
             return None;
         }
         let colony = Colony::shared();
@@ -493,8 +510,37 @@ impl Agent {
                 }
             }
             JobKind::Farm(job) => {
+                // A bucket is part of a farmer's kit once the farm has plots. One is taken
+                // along when the stockpile has it; only the jobs with water wait for it.
+                let holds = |m: Material| has(inventory, m) > 0;
+                let has_bucket = holds(Material::Bucket) || holds(Material::WaterBucket);
+                let fetch = |m: Material| Errand { withdraw: vec![(m, 1)], ..Errand::default() };
+                if self.role == Role::Farmer
+                    && !has_bucket
+                    && steps == 0
+                    && colony.farm_has_plots()
+                    && let Some(chest) = colony.chest_with(Material::Bucket)
+                {
+                    return Work::Do(self.errand(chest, fetch(Material::Bucket)));
+                }
+                let needed = match job {
+                    FarmJob::FillBucket(_) if holds(Material::WaterBucket) => return Work::Done,
+                    FarmJob::FillBucket(_) => Some((Material::Bucket, "no bucket in pockets or the stockpile")),
+                    FarmJob::PlaceWater(_) => Some((Material::WaterBucket, "no full bucket in pockets or the stockpile")),
+                    // Dirt isn't kept in the stockpile.
+                    FarmJob::FillIn(_) if !holds(Material::Dirt) => return Work::Cannot("no dirt in pockets".into()),
+                    _ => None,
+                };
+                if let Some((material, why)) = needed
+                    && !holds(material)
+                {
+                    return match colony.chest_with(material) {
+                        Some(chest) if steps < 2 => Work::Do(self.errand(chest, fetch(material))),
+                        _ => Work::Cannot(why.into()),
+                    };
+                }
                 // Tilled soil is planted straight away, so tilling takes seeds too.
-                if !matches!(job, FarmJob::Harvest(_)) && has(inventory, Material::Seeds) == 0 {
+                if matches!(job, FarmJob::Till(_) | FarmJob::Plant(_)) && has(inventory, Material::Seeds) == 0 {
                     return match colony.chest_with(Material::Seeds) {
                         Some(chest) if steps < 2 => Work::Do(self.errand(chest, Errand {
                             withdraw: vec![(Material::Seeds, 16)],
@@ -782,12 +828,14 @@ impl Agent {
     fn find_grass(&self, senses: &Senses) -> Option<(i32, i32, i32)> {
         let colony = Colony::shared();
         let center = colony.farm_center().unwrap_or_else(|| senses.here());
+        // A whole plot takes more seeds than the grass right round it gives.
+        const RANGE: i32 = 32;
         let grass = [Block::SHORT_GRASS.id, Block::TALL_GRASS.id, Block::FERN.id];
         let mut found: Vec<(i32, (i32, i32, i32))> = Vec::new();
         {
             let view = senses.world.view();
-            for x in center.0 - 16..=center.0 + 16 {
-                for z in center.2 - 16..=center.2 + 16 {
+            for x in center.0 - RANGE..=center.0 + RANGE {
+                for z in center.2 - RANGE..=center.2 + RANGE {
                     for y in center.1 - 3..=center.1 + 4 {
                         let block = BlockStateId::new_or_air(view.block(x, y, z)).to_block();
                         if grass.contains(&block.id) && can_stand(&view, (x, y, z)) {
@@ -983,6 +1031,17 @@ mod tests {
         assert!(is_useful(Item::BREAD.id));
         assert!(!is_useful(Item::DIRT.id));
         assert!(!is_useful(Item::GRANITE.id));
+    }
+
+    #[test]
+    fn a_stack_partly_kept_is_not_handed_in_over_and_over() {
+        let mut inventory = Inventory::default();
+        inventory.set_hotbar(0, Stack { item: Item::BUCKET.id, count: 2 });
+        assert!(!carries_foreign_goods(&inventory, Role::Farmer), "the stack is kept whole");
+        inventory.set_hotbar(1, Stack { item: Item::WATER_BUCKET.id, count: 1 });
+        inventory.set_hotbar(2, Stack { item: Item::WATER_BUCKET.id, count: 1 });
+        assert!(carries_foreign_goods(&inventory, Role::Farmer), "the second full one goes in");
+        assert!(carries_foreign_goods(&inventory, Role::Miner));
     }
 
     #[test]
