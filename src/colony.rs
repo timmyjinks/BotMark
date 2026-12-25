@@ -828,6 +828,26 @@ impl ColonyState {
             .sum();
         self.stock(material) + pockets + furnace
     }
+
+    /// Stone pickaxes that can be put to work: the stockpile's, the miners', and what a
+    /// crafter has just made. One gone astray in another bot's pocket doesn't count.
+    fn stone_pickaxes_at_hand(&self) -> u32 {
+        let pockets: u32 = self
+            .bots
+            .values()
+            .filter(|b| matches!(b.role, Role::Miner | Role::Crafter))
+            .flat_map(|b| &b.carrying)
+            .filter(|(name, _)| *name == "stone_pickaxe")
+            .map(|&(_, n)| n)
+            .sum();
+        self.stock(Material::StonePickaxe) + pockets
+    }
+
+    /// With no stone pickaxe and no cobblestone to make one, waiting would be for good: the
+    /// cobblestone comes from the quarry. The ore in its way is lost instead.
+    fn digs_through_ore(&self) -> bool {
+        self.stone_pickaxes_at_hand() == 0 && self.stock(Material::Cobblestone) < 3
+    }
 }
 
 #[derive(Default)]
@@ -1464,6 +1484,12 @@ impl Colony {
             .filter(|&(_, used)| used >= HAUL_MIN_SLOTS)
             .max_by_key(|&(p, used)| (used, std::cmp::Reverse(p)))
             .map(|(p, _)| p)
+    }
+
+    /// Whether ore in the quarry's way is to be dug out with a lesser pickaxe: see
+    /// `ColonyState::digs_through_ore`.
+    pub fn digs_through_ore(&self) -> bool {
+        self.state.lock().unwrap().digs_through_ore()
     }
 
     /// A bot needs a tool for its job and there is none in the stockpile.
@@ -2755,7 +2781,8 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
     }
 
     // The quarry: the next few blocks of the staircase or tunnels, as `claim_dig` hands out.
-    let stone_pickaxe_around = state.held(Material::StonePickaxe) > 0;
+    let stone_pickaxe_around = state.stone_pickaxes_at_hand() > 0;
+    let digs_through_ore = state.digs_through_ore();
     if let Some(quarry) = &mut state.quarry {
         let next: Vec<Pos> = quarry
             .steps
@@ -2776,7 +2803,7 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
             let stone_needed = recipes::pickaxe_for(view.block(p.0, p.1, p.2)) == Some(Material::StonePickaxe);
             let blocked = if !pickaxe_around {
                 Some("needs a pickaxe: none in the stockpile; a craft job is posted".to_string())
-            } else if stone_needed && !stone_pickaxe_around {
+            } else if stone_needed && !stone_pickaxe_around && !digs_through_ore {
                 want(Material::StonePickaxe, 1, 1);
                 Some("ore in the way needs a stone pickaxe: none in the stockpile; a craft job is posted".to_string())
             } else {
@@ -2792,6 +2819,24 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
     if farm.hoe {
         want(Material::Hoe, 1, 1);
     }
+
+    // However many bots asked, no more stone pickaxes than there are blocks that need one,
+    // less those already to hand.
+    let stone_work = posts
+        .iter()
+        .filter(|(kind, ..)| match *kind {
+            JobKind::Mine(p) => recipes::pickaxe_for(view.block(p.0, p.1, p.2)) == Some(Material::StonePickaxe),
+            JobKind::MineOre(_, ore) => ore.pickaxe() == Material::StonePickaxe,
+            _ => false,
+        })
+        .count() as u32;
+    let at_hand = state.stone_pickaxes_at_hand();
+    crafts.retain_mut(|(material, n, _)| {
+        if *material == Material::StonePickaxe {
+            *n = (*n).min(stone_work).saturating_sub(at_hand);
+        }
+        *n > 0
+    });
 
     for (material, n, urgency) in crafts {
         let blocked = if material == Material::Bread {
@@ -4712,6 +4757,69 @@ mod tests {
         assert!(jobs.iter().any(|(k, _)| *k == JobKind::Craft(Material::Pickaxe, 1)));
         let mine = jobs.iter().find(|(k, _)| matches!(k, JobKind::Mine(_))).expect("quarry jobs");
         assert!(mine.1.as_deref().is_some_and(|why| why.contains("pickaxe")));
+    }
+
+    /// A colony whose quarry runs into copper ore for its next `ore` blocks.
+    fn colony_with_ore_in_the_way(world: &World, bots: u32, ore: usize) -> Colony {
+        let colony = colony_with_stockpile(world, bots);
+        let quarry = test_quarry();
+        let view = world.view();
+        let next: Vec<Pos> = quarry.steps.iter().copied().filter(|p| !is_dug(view.block(p.0, p.1, p.2))).take(ore).collect();
+        drop(view);
+        for p in next {
+            world.set_block(p.0, p.1, p.2, Block::COPPER_ORE.default_state.id.as_u16());
+        }
+        colony.state.lock().unwrap().quarry = Some(quarry);
+        colony.set_quota(Role::Miner, Some(bots as usize));
+        colony.plan(world, false, false);
+        colony
+    }
+
+    fn stone_pickaxe_crafts(colony: &Colony) -> Vec<u32> {
+        board_kinds(colony)
+            .iter()
+            .filter_map(|(k, _)| match k {
+                JobKind::Craft(Material::StonePickaxe, n) => Some(*n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ore_in_the_way_does_not_stop_the_quarry_when_no_stone_pickaxe_can_be_made() {
+        let world = flat_test_world();
+        let colony = colony_with_ore_in_the_way(&world, 3, 4);
+        colony.report_pockets(1, 20, vec![("wooden_pickaxe", 1)]);
+        let blocked = |colony: &Colony| {
+            board_kinds(colony).into_iter().filter(|(k, _)| matches!(k, JobKind::Mine(_))).map(|(_, why)| why).collect::<Vec<_>>()
+        };
+        // No cobblestone for one, and the quarry is where it comes from: dig through.
+        colony.plan(&world, false, false);
+        assert_eq!(blocked(&colony), vec![None; 4]);
+        assert!(colony.digs_through_ore());
+        // With cobblestone to make one of, the ore is worth waiting to keep.
+        let chest = colony.square().unwrap().chest_sites[0];
+        colony.record_chest(chest, &[Stack { item: pumpkin_data::item::Item::COBBLESTONE.id, count: 3 }]);
+        colony.plan(&world, false, false);
+        assert!(blocked(&colony).iter().all(|why| why.as_deref().is_some_and(|w| w.contains("stone pickaxe"))));
+        assert!(!colony.digs_through_ore());
+    }
+
+    #[test]
+    fn only_as_many_stone_pickaxes_are_made_as_there_is_work_and_none_on_hand() {
+        let world = flat_test_world();
+        let colony = colony_with_ore_in_the_way(&world, 6, 1);
+        let chest = colony.square().unwrap().chest_sites[0];
+        colony.record_chest(chest, &[Stack { item: pumpkin_data::item::Item::COBBLESTONE.id, count: 64 }]);
+        for bot in 1..=6 {
+            colony.request_tool(bot, Material::StonePickaxe);
+        }
+        colony.plan(&world, false, false);
+        assert_eq!(stone_pickaxe_crafts(&colony), vec![1]);
+        // One a miner already carries does the job.
+        colony.report_pockets(1, 20, vec![("stone_pickaxe", 1)]);
+        colony.plan(&world, false, false);
+        assert_eq!(stone_pickaxe_crafts(&colony), Vec::<u32>::new());
     }
 
     #[test]

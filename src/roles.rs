@@ -471,7 +471,8 @@ impl Agent {
             JobKind::Chop(_) => self.fetch_tool(senses, Material::Axe, false, work),
             // Iron or copper ore in the quarry's way is kept only with a stone pickaxe.
             JobKind::Mine(p) => {
-                let stone = recipes::pickaxe_for(senses.world.block(p.0, p.1, p.2)) == Some(Material::StonePickaxe);
+                let stone = recipes::pickaxe_for(senses.world.block(p.0, p.1, p.2)) == Some(Material::StonePickaxe)
+                    && !colony.digs_through_ore();
                 let pickaxe = if stone { Material::StonePickaxe } else { Material::Pickaxe };
                 self.fetch_tool(senses, pickaxe, true, work)
             }

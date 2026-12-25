@@ -261,6 +261,10 @@ impl Board {
         let world = kind.is_world_job();
         match self.jobs.iter_mut().find(|j| j.kind.key() == key) {
             Some(job) => {
+                // What it waited for has come: failing without it counts for nothing now.
+                if job.blocked.is_some() && blocked.is_none() {
+                    self.strikes.remove(&key);
+                }
                 job.kind = kind;
                 job.pos = pos;
                 job.urgency = urgency;
@@ -525,6 +529,20 @@ mod tests {
         // Success wipes the slate.
         board.succeed(haul.key());
         assert_eq!(board.state(&job), JobState::Open);
+    }
+
+    #[test]
+    fn failures_while_blocked_are_forgotten_once_the_job_can_be_done() {
+        let craft = JobKind::Craft(Material::StonePickaxe, 1);
+        let mut board = Board::default();
+        board.post(craft, (0, 64, 0), 1, Some("needs 3 cobblestone".into()), None);
+        for _ in 0..MAX_FAILURES {
+            board.fail(craft.key());
+        }
+        board.begin_posting();
+        board.post(craft, (0, 64, 0), 1, None, None);
+        board.finish_posting();
+        assert_eq!(board.state(board.get(craft.key()).unwrap()), JobState::Open);
     }
 
     #[test]

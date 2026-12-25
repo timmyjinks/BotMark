@@ -1582,10 +1582,12 @@ impl Agent {
         }
         if !can_harvest(senses.inventory, state) {
             // Stone without a pickaxe drops nothing, nor iron ore without a stone one. Ore that
-            // takes an iron pickaxe is dug through with whatever we have rather than hold up
-            // the quarry.
+            // takes an iron pickaxe, or a stone one there's no making, is dug through with
+            // whatever we have rather than hold up the quarry.
             let needed = recipes::pickaxe_for(state).unwrap_or(Material::Pickaxe);
-            if needed != Material::IronPickaxe || senses.inventory.count(|i| Material::Pickaxe.matches(i)) == 0 {
+            let make_do = needed == Material::IronPickaxe
+                || (needed == Material::StonePickaxe && colony.digs_through_ore());
+            if !make_do || senses.inventory.count(|i| Material::Pickaxe.matches(i)) == 0 {
                 colony.release_dig(target);
                 colony.request_tool(self.id, needed);
                 return self.rest();
