@@ -4,9 +4,9 @@
 //! restarts and can be read with `jq` or any script. Roles aren't recorded: they're handed out
 //! from moment to moment and say little about how the town is doing.
 //!
-//! It is also how a restarted colony picks up where it left off: the town square and the
-//! buildings planned but not finished are read back (`previous_town`), for the same server.
-//! Nothing else (stockpile, quarry, farm, roles) is restored; the world itself holds those.
+//! It is also how a restarted colony picks up where it left off: the town square, its buildings,
+//! the farm and the quarry are read back (`previous_town`), for the same server. The rest
+//! (stockpile, roles) isn't restored; the world itself holds what matters of it.
 //!
 //! Lock order: the colony may call in here while holding its own lock; nothing in here ever
 //! takes the colony's lock.
@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::pathfind::Pos;
-use crate::schematic::{Building, Facing};
+use crate::schematic::{Building, Facing, Style};
 
 /// Events kept in memory for the control panel, including ones read back from earlier runs.
 const RECENT: usize = 300;
@@ -47,6 +47,9 @@ pub struct PlannedBuilding {
     /// The north-west corner at floor level.
     pub floor: Pos,
     pub front: Facing,
+    /// How it's laid out. Buildings from before the grid have no style written down and are
+    /// cottages.
+    pub style: Style,
 }
 
 /// A quarry an earlier run was working: its layout and how many tunnels it had laid out.
@@ -83,6 +86,10 @@ pub struct Town {
     /// The field: its water and, from builds that write it down, its soil. Without the soil the
     /// field is found again from the farmland around the water.
     pub farm: Option<(Pos, Vec<Pos>)>,
+    /// The farm's grid plots, by the water in the middle of each, in the order they were laid
+    /// out, and the places kept free for more.
+    pub farm_plots: Vec<Pos>,
+    pub farm_room: Vec<Pos>,
     pub quarry: Option<SavedQuarry>,
     /// Quarries shut down in earlier runs, with the tunnels dug in them, so a new one isn't dug
     /// through them.
@@ -189,6 +196,7 @@ fn planned_of(event: &Value) -> Option<PlannedBuilding> {
         kind: Building::from_name(event["kind"].as_str()?)?,
         floor: pos_of(&event["floor"])?,
         front: Facing::from_name(event["front"].as_str()?)?,
+        style: event["style"].as_str().and_then(Style::from_name).unwrap_or(Style::Cottage),
     })
 }
 
@@ -225,15 +233,21 @@ fn town_from(history: &[Value]) -> Option<Town> {
             unfinished.push(planned);
         }
     }
-    let farm = history
-        .iter()
-        .rev()
-        .find(|e| e["type"] == "farm_laid_out")
-        .and_then(|e| {
-            let water = pos_of(&e["at"])?;
-            let soil = e["soil"].as_array().map(|a| a.iter().filter_map(pos_of).collect()).unwrap_or_default();
-            near(water).then_some((water, soil))
-        });
+    let blocks = |v: &Value| -> Vec<Pos> { v.as_array().map(|a| a.iter().filter_map(pos_of).collect()).unwrap_or_default() };
+    let farm = history.iter().rposition(|e| e["type"] == "farm_laid_out").and_then(|i| {
+        let water = pos_of(&history[i]["at"])?;
+        // The field as it had grown to since, if it did.
+        let grown = history[i + 1..].iter().rev().find(|e| e["type"] == "farm_grown");
+        near(water).then(|| (water, blocks(&grown.unwrap_or(&history[i])["soil"])))
+    });
+    let mut farm_plots: Vec<Pos> = Vec::new();
+    let mut farm_room: Vec<Pos> = Vec::new();
+    for event in history.iter().filter(|e| e["type"] == "farm_plot") {
+        if let Some(at) = pos_of(&event["at"]).filter(|&at| near(at) && !farm_plots.contains(&at)) {
+            farm_plots.push(at);
+            farm_room = blocks(&event["room"]);
+        }
+    }
     let quarry = quarry_from(history, near);
     let old_quarries = history
         .iter()
@@ -249,7 +263,7 @@ fn town_from(history: &[Value]) -> Option<Town> {
             depots.push(at);
         }
     }
-    Some(Town { origin, table, chest_sites, unfinished, finished: built, farm, quarry, old_quarries, depots })
+    Some(Town { origin, table, chest_sites, unfinished, finished: built, farm, farm_plots, farm_room, quarry, old_quarries, depots })
 }
 
 /// The town an earlier run on this server left behind, if the chronicle knows one.
@@ -413,9 +427,9 @@ mod tests {
         assert_eq!(town.table, (30, 64, 0));
         assert_eq!(town.chest_sites[3], (32, 64, 2));
         // The unfinished house is the only one carried over, once.
-        assert_eq!(town.unfinished, vec![PlannedBuilding { kind: Building::House, floor: (-3, 64, -13), front: Facing::South }]);
+        assert_eq!(town.unfinished, vec![PlannedBuilding { kind: Building::House, floor: (-3, 64, -13), front: Facing::South, style: Style::Cottage }]);
         // The finished one is kept too, as built, so nothing goes up on top of it.
-        assert_eq!(town.finished, vec![(PlannedBuilding { kind: Building::House, floor: (-3, 64, 7), front: Facing::South }, 0)]);
+        assert_eq!(town.finished, vec![(PlannedBuilding { kind: Building::House, floor: (-3, 64, 7), front: Facing::South, style: Style::Cottage }, 0)]);
         assert_eq!(town.farm, None);
         // A town square without the full layout is worked out from its table.
         let (origin, _, sites) = square_of(&json!({"at": [10, 64, 10]})).unwrap();
@@ -428,6 +442,17 @@ mod tests {
         // A field, with its soil written down, comes back as it was.
         history.push(json!({"type": "farm_laid_out", "at": [20, 62, 4], "soil": [[21, 62, 4], [22, 62, 4]]}));
         assert_eq!(town_from(&history).unwrap().farm, Some(((20, 62, 4), vec![(21, 62, 4), (22, 62, 4)])));
+        assert!(town_from(&history).unwrap().farm_plots.is_empty());
+        // Grown since, and with a grid of plots laid out: all of it comes back, each plot once.
+        history.push(json!({"type": "farm_grown", "at": [21, 62, 4], "soil": [[21, 62, 4], [22, 62, 4], [23, 62, 4]]}));
+        history.push(json!({"type": "farm_plot", "at": [60, 63, 0], "room": [[70, 63, 0], [60, 63, 10]]}));
+        history.push(json!({"type": "farm_plot", "at": [70, 64, 0], "room": [[60, 63, 10]]}));
+        history.push(json!({"type": "farm_plot", "at": [60, 63, 0], "room": [[60, 63, 10]]}));
+        history.push(json!({"type": "farm_plot", "at": [900, 63, 0], "room": []}));
+        let farmed = town_from(&history).unwrap();
+        assert_eq!(farmed.farm, Some(((20, 62, 4), vec![(21, 62, 4), (22, 62, 4), (23, 62, 4)])));
+        assert_eq!(farmed.farm_plots, vec![(60, 63, 0), (70, 64, 0)]);
+        assert_eq!(farmed.farm_room, vec![(60, 63, 10)]);
         let layout = json!({"start": [40, 10], "top": 60, "dir": [1, 0], "side": [0, 1], "depth": 20});
         history.push(json!({"type": "quarry_opened", "quarry": layout}));
         history.push(json!({"type": "quarry_extended", "arms": 3, "at": [62, 41, 9], "message": "Quarry dug out; extending it with tunnel 2 (12 long) at height 41"}));

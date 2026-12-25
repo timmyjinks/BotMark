@@ -223,7 +223,7 @@ const DESC = {
   builder: "Builds houses and the other buildings.",
   hauler: "Empties drop-off chests into the stockpile.",
 };
-const MAP = { ground: "#1d2817", grid: "#26331e", farm: "#9a7a2c", quarry: "#79818a", oldQuarry: "#474d47", tree: "#4b9a3f", chest: "#e8b93f", depot: "#6bb0ee", table: "#c593ee", furnace: "#ff7a3d", square: "#a5dc78", plot: "#ee9552" };
+const MAP = { ground: "#1d2817", grid: "#26331e", farm: "#9a7a2c", water: "#3f76e4", quarry: "#79818a", oldQuarry: "#474d47", tree: "#4b9a3f", chest: "#e8b93f", depot: "#6bb0ee", table: "#c593ee", furnace: "#ff7a3d", square: "#a5dc78", plot: "#ee9552" };
 const ORES = { coal: "#5b6068", iron: "#e0b497", copper: "#e07b4f", gold: "#ffdc4a", redstone: "#ff4433", lapis: "#4a78f0", diamond: "#5cebe4", emerald: "#35d873" };
 const WORK_COLORS = { construct: COLORS.builder, craft: COLORS.crafter, mine: COLORS.miner, farm: COLORS.farmer, chop: COLORS.lumberjack, haul: COLORS.hauler };
 const STATE_COLORS = { claimed: "#86c454", open: "#a5ab99", blocked: "#f0b03f", resting: "#6bb0ee", failed: "#f0705c" };
@@ -441,8 +441,8 @@ function renderWorks() {
       : !f ? `<div class="dim">No bot has looked inside yet.</div>`
       : `<div class="slots">${slot("Smelting", f.input)}${slot("Fuel", f.fuel)}${slot("Done", f.output)}</div><div class="dim">${f.busy ? esc(f.busy[0].toUpperCase() + f.busy.slice(1)) + ". " : ""}Last checked ${fmtTime(f.seen_secs)} ago.</div>`}</div>`);
   }
-  const farm = (s.farm || []).length;
-  parts.push(`<div class="sub"><h3>Farm and forest</h3>${farm ? plural(farm, "farm block") : "No farm yet"}, ${plural(s.trees.length, "known tree")}</div>`);
+  const farm = (s.farm || []).length, farmPlots = (s.farm_plots || []).length;
+  parts.push(`<div class="sub"><h3>Farm and forest</h3>${farm ? plural(farm, "farm block") : "No farm yet"}${farmPlots ? ` with ${plural(farmPlots, "9x9 plot")} of ${Number(s.farm_plots_wanted)} wanted` : ""}, ${plural(s.trees.length, "known tree")}</div>`);
   put($("works"), parts.join(""));
 }
 
@@ -537,6 +537,7 @@ function draw() {
 
   const farm = state.farm || [], quarry = state.quarry || [], sq = state.square;
   farm.forEach(p => cell(p[0], p[2], MAP.farm));
+  (state.farm_plots || []).forEach(p => cell(p[0], p[2], MAP.water));
   (state.old_quarries || []).forEach(p => cell(p[0], p[1], MAP.oldQuarry));
   quarry.forEach(p => cell(p[0], p[2], MAP.quarry));
   state.trees.forEach(p => { const [px, py] = toScreen(p[0] + .5, p[2] + .5), r = Math.max(3, s * 1.1); ctx.fillStyle = MAP.tree; ctx.fillRect(px - r, py - r, 2 * r, 2 * r); });
@@ -619,6 +620,7 @@ function thingAt(wx, wz) {
   if (s.square && on(s.square.table)) return "Crafting table";
   if (s.chests.some(on)) return "Stockpile chest";
   if (s.depots.some(near)) return "Drop-off chest";
+  if ((s.farm_plots || []).some(on)) return "Farm plot's water";
   if ((s.farm || []).some(on)) return "Farm field";
   const plot = s.plots.find(p => bx >= p.min[0] && bx <= p.max[0] && bz >= p.min[1] && bz <= p.max[1]);
   if (plot) return `${kindName(plot.kind)} #${plot.number}, ${plot.finished ? "finished" : `${plot.done} of ${plot.total} blocks`}`;

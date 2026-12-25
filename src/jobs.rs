@@ -98,7 +98,7 @@ pub enum JobKind {
     Chop(Pos),
     /// Dig this block of the quarry.
     Mine(Pos),
-    /// Till, plant or harvest a block of the field.
+    /// Till, plant or harvest a block of the farm, or level and water a new plot of it.
     Farm(FarmJob),
     /// Break grass near the field for seeds.
     GatherSeeds,
@@ -168,6 +168,12 @@ impl JobKind {
             Self::Farm(FarmJob::Till(p)) => format!("till the soil at {}", at(p)),
             Self::Farm(FarmJob::Plant(p)) => format!("plant seeds at {}", at(p)),
             Self::Farm(FarmJob::Harvest(p)) => format!("harvest the wheat at {}", at(p)),
+            Self::Farm(FarmJob::Shave(p)) => format!("level a farm plot: dig off the bump at {}", at(p)),
+            Self::Farm(FarmJob::FillIn(p)) => format!("level a farm plot: fill the dip at {} with dirt", at(p)),
+            Self::Farm(FarmJob::DigDirt(p)) => format!("dig dirt for a farm plot at {}", at(p)),
+            Self::Farm(FarmJob::DigHole(p)) => format!("dig the water hole of the farm plot at {}", at(p)),
+            Self::Farm(FarmJob::FillBucket(p)) => format!("fill a bucket with water at {}", at(p)),
+            Self::Farm(FarmJob::PlaceWater(p)) => format!("pour water into the farm plot at {}", at(p)),
             Self::GatherSeeds => "gather seeds from grass".into(),
             Self::Build(job) => match job.step.kind {
                 StepKind::Clear => format!("clear {} for building #{}", at(job.step.pos), job.plot),

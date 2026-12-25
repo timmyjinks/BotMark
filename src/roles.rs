@@ -7,12 +7,12 @@
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockStateId};
 
-use crate::agent::{Agent, Errand, FurnaceLoad, Senses, Stage, Task, material_of};
+use crate::agent::{Agent, Errand, FurnaceLoad, Senses, Stage, Task, kept_slots, material_of};
 use crate::colony::{Colony, FarmJob, Role, StepKind, is_any_air};
 use crate::inventory::Inventory;
 use crate::jobs::{self, JobKind, WorkType};
 use crate::pathfind::{can_stand, is_open, is_water};
-use crate::recipes::{self, Head, Ingredient, Material, Recipe};
+use crate::recipes::{self, Head, Ingredient, Material, Recipe, Wood};
 
 /// Lumberjacks take their logs home at this many.
 const LOAD: u32 = 24;
@@ -71,6 +71,7 @@ pub(crate) fn is_useful(item: u16) -> bool {
         Torch,
         Furnace,
         Bucket,
+        WaterBucket,
         IronDoor,
     ]
     .iter()
@@ -91,7 +92,13 @@ fn keep_for(role: Role) -> Vec<(Material, u32)> {
         keep.push((tool, 1));
     }
     match role {
-        Role::Farmer => keep.push((Material::Seeds, 64)),
+        // A bucket each, for the plots' water, and what dirt a plot's dips still need.
+        Role::Farmer => keep.extend([
+            (Material::Seeds, 64),
+            (Material::Bucket, 1),
+            (Material::WaterBucket, 1),
+            (Material::Dirt, 64),
+        ]),
         Role::Lumberjack => keep.push((Material::Sapling, 8)),
         // The crafter keeps its raw materials, and hands over the bread it bakes.
         // Planks too: they're what stairs and doors are made from, so handing them over only
@@ -122,15 +129,16 @@ fn kept(keep: &[(Material, u32)], material: Material) -> u32 {
     keep.iter().filter(|(k, _)| *k == material).map(|&(_, n)| n).sum()
 }
 
-/// Which item of `material` to build with: `prefer` if we carry it, else our largest stack,
-/// so a building isn't made of mixed woods when we can help it.
-pub(crate) fn block_item(inventory: &Inventory, material: Material, prefer: Option<u16>) -> u16 {
+/// Which item of `material` to build with: that of `wood` if we carry it, else oak, else our
+/// largest stack, so a building isn't made of mixed woods.
+pub(crate) fn block_item(inventory: &Inventory, material: Material, wood: Option<Wood>) -> u16 {
     let carried: Vec<u16> = inventory
         .slots_with(|i| material.matches(i))
         .into_iter()
         .map(|s| inventory.slot(s).item)
         .collect();
-    match prefer.filter(|p| carried.contains(p)) {
+    let of = |w: Wood| material.of_wood(w).filter(|item| carried.contains(item));
+    match wood.and_then(of).or_else(|| of(recipes::PREFERRED_WOOD)) {
         Some(item) => item,
         None => carried
             .iter()
@@ -154,8 +162,21 @@ fn carries_foreign_goods(inventory: &Inventory, role: Role) -> bool {
         (Material::WoodenDoor, 0),
         (Material::CraftingTable, 0),
         (Material::Chest, 0),
+        (Material::Bucket, 0),
+        (Material::WaterBucket, 0),
     ];
-    loose.iter().any(|&(m, slack)| has(inventory, m) > kept(&keep, m) + slack) || carries_spare_tools(inventory, role, None)
+    // Only whole stacks are handed in, so only what's in stacks we don't keep counts. Two buckets
+    // in one pocket, say, would otherwise bring the bot back to the chest again and again.
+    let kept_slots = kept_slots(inventory, &keep);
+    let spare = |m: Material| -> u32 {
+        inventory
+            .slots_with(|i| m.matches(i))
+            .into_iter()
+            .filter(|slot| !kept_slots.contains(slot))
+            .map(|slot| u32::from(inventory.slot(slot).count))
+            .sum()
+    };
+    loose.iter().any(|&(m, slack)| spare(m) > slack) || carries_spare_tools(inventory, role, None)
 }
 
 /// Whether a bot holds tools beyond the one for its own job and `also`, the one its current
@@ -239,12 +260,9 @@ impl Agent {
 
     fn deliver_keeping(&mut self, senses: &Senses, use_depots: bool, keep: Vec<(Material, u32)>) -> Option<Task> {
         let inventory = senses.inventory;
-        let kept: u32 = keep
-            .iter()
-            .map(|&(m, n)| inventory.count(|i| m.matches(i)).min(n.max(64)))
-            .sum();
-        let carried = inventory.count(|_| true);
-        if carried <= kept {
+        // Whole stacks go in, so with nothing but stacks we keep there's nothing to hand in.
+        let kept = kept_slots(inventory, &keep);
+        if inventory.slots_with(|_| true).iter().all(|slot| kept.contains(slot)) {
             return None;
         }
         let colony = Colony::shared();
@@ -257,6 +275,7 @@ impl Agent {
             deposit: true,
             keep,
             withdraw: Vec::new(),
+            wood: None,
             take_all: false,
         }))
     }
@@ -491,8 +510,37 @@ impl Agent {
                 }
             }
             JobKind::Farm(job) => {
+                // A bucket is part of a farmer's kit once the farm has plots. One is taken
+                // along when the stockpile has it; only the jobs with water wait for it.
+                let holds = |m: Material| has(inventory, m) > 0;
+                let has_bucket = holds(Material::Bucket) || holds(Material::WaterBucket);
+                let fetch = |m: Material| Errand { withdraw: vec![(m, 1)], ..Errand::default() };
+                if self.role == Role::Farmer
+                    && !has_bucket
+                    && steps == 0
+                    && colony.farm_has_plots()
+                    && let Some(chest) = colony.chest_with(Material::Bucket)
+                {
+                    return Work::Do(self.errand(chest, fetch(Material::Bucket)));
+                }
+                let needed = match job {
+                    FarmJob::FillBucket(_) if holds(Material::WaterBucket) => return Work::Done,
+                    FarmJob::FillBucket(_) => Some((Material::Bucket, "no bucket in pockets or the stockpile")),
+                    FarmJob::PlaceWater(_) => Some((Material::WaterBucket, "no full bucket in pockets or the stockpile")),
+                    // Dirt isn't kept in the stockpile.
+                    FarmJob::FillIn(_) if !holds(Material::Dirt) => return Work::Cannot("no dirt in pockets".into()),
+                    _ => None,
+                };
+                if let Some((material, why)) = needed
+                    && !holds(material)
+                {
+                    return match colony.chest_with(material) {
+                        Some(chest) if steps < 2 => Work::Do(self.errand(chest, fetch(material))),
+                        _ => Work::Cannot(why.into()),
+                    };
+                }
                 // Tilled soil is planted straight away, so tilling takes seeds too.
-                if !matches!(job, FarmJob::Harvest(_)) && has(inventory, Material::Seeds) == 0 {
+                if matches!(job, FarmJob::Till(_) | FarmJob::Plant(_)) && has(inventory, Material::Seeds) == 0 {
                     return match colony.chest_with(Material::Seeds) {
                         Some(chest) if steps < 2 => Work::Do(self.errand(chest, Errand {
                             withdraw: vec![(Material::Seeds, 16)],
@@ -523,23 +571,27 @@ impl Agent {
                 let StepKind::Place(material, _) = job.step.kind else {
                     return Work::Do(self.start_build(job));
                 };
-                if has(inventory, material) > 0 {
+                // A building is all one wood: only what's of its wood will do.
+                let wood = colony.wood_of_plot(job.plot);
+                let carried = |m: Material| inventory.count(|i| m.matches_wood(i, wood));
+                if carried(material) > 0 {
                     return Work::Do(self.start_build(job));
                 }
-                if colony.stock(material) == 0 || steps >= 2 {
-                    return Work::Cannot(format!("no {} in pockets or the stockpile", material.label()));
+                if colony.stock_of(material, wood) == 0 || steps >= 2 {
+                    let of = wood.filter(|_| material.is_wood()).map_or(String::new(), |w| format!("{w} "));
+                    return Work::Cannot(format!("no {of}{} in pockets or the stockpile", material.label()));
                 }
                 // Fetch what the building needs that the stockpile has, this block's first.
                 let mut fetch: Vec<(Material, u32)> = vec![(material, BUILD_LOAD)];
-                let target = (f64::from(job.step.pos.0), f64::from(job.step.pos.1), f64::from(job.step.pos.2));
-                for (m, n) in colony.building_needs(senses.world, target) {
-                    if m != material && colony.stock(m) > 0 && has(inventory, m) < n.min(BUILD_LOAD) {
+                for (m, n) in colony.building_needs(senses.world, job.plot) {
+                    if m != material && colony.stock_of(m, wood) > 0 && carried(m) < n.min(BUILD_LOAD) {
                         fetch.push((m, n.min(BUILD_LOAD)));
                     }
                 }
-                match colony.chest_with(material) {
+                match colony.chest_with_wood(material, wood) {
                     Some(chest) => Work::Do(self.errand(chest, Errand {
                         withdraw: fetch,
+                        wood,
                         ..Errand::default()
                     })),
                     None => Work::Cannot("the stockpile's chests are unknown".into()),
@@ -630,25 +682,19 @@ impl Agent {
             let times = n.min(4).min(wheat / 3).max(1);
             return self.make(senses, recipes::bread(), times).ok_or_else(|| "needs 3 wheat".into());
         }
-        let roof = colony.roof_wood();
-        // Stairs and doors take six planks of one wood a craft. With too little wood in our
-        // pockets, fetch planks from the stockpile (which may hold hundreds) rather than
-        // waiting on logs of one particular wood.
-        if matches!(material, Material::WoodenStairs | Material::WoodenDoor)
-            && self.wood_for(senses, 6, roof).is_none()
-            && colony.stock(Material::Planks) >= 6
-            && let Some(chest) = colony.chest_with(Material::Planks)
-        {
-            return Ok(self.errand(chest, Errand {
-                withdraw: vec![(Material::Planks, 64)],
-                ..Errand::default()
-            }));
-        }
+        // What's made of wood is made of the wood of the building that needs it, so a house
+        // isn't roofed in another wood than its walls.
+        let wood = material.is_wood().then(|| colony.wood_wanted(senses.world, material)).flatten();
+        let planks_needed = match material {
+            Material::WoodenStairs | Material::WoodenDoor => 6,
+            Material::Fence => 4,
+            _ => 0,
+        };
         let recipe = match material {
-            Material::WoodenStairs => self.wood_for(senses, 6, roof).and_then(recipes::stairs),
-            Material::WoodenDoor => self.wood_for(senses, 6, roof).and_then(recipes::door),
-            Material::Planks => self.log_for(senses).and_then(recipes::planks),
-            Material::Fence => self.wood_for(senses, 4, None).and_then(recipes::fence),
+            Material::WoodenStairs => self.wood_for(senses, 6, wood).and_then(recipes::stairs),
+            Material::WoodenDoor => self.wood_for(senses, 6, wood).and_then(recipes::door),
+            Material::Planks => self.log_for(senses, wood).and_then(recipes::planks),
+            Material::Fence => self.wood_for(senses, 4, wood).and_then(recipes::fence),
             Material::CraftingTable => Some(recipes::crafting_table()),
             Material::Chest => Some(recipes::chest()),
             Material::Furnace => Some(recipes::furnace()),
@@ -657,14 +703,25 @@ impl Agent {
             other => return Err(format!("{} isn't crafted", other.label())),
         };
         let Some(recipe) = recipe else {
-            // Logs first; what wood they are decides the stairs and doors.
-            if let Some(chest) = colony.chest_with(Material::Log) {
-                return Ok(self.errand(chest, Errand {
-                    withdraw: vec![(Material::Log, CRAFT_LOGS)],
+            // Planks of the wood from the stockpile (which may hold hundreds) rather than
+            // waiting on logs; else logs of it.
+            let fetch = |m: Material, n: u32| {
+                let errand = Errand {
+                    withdraw: vec![(m, n)],
+                    wood,
                     ..Errand::default()
-                }));
+                };
+                colony.chest_with_wood(m, wood).map(|chest| (chest, errand))
+            };
+            let errand = (planks_needed > 0 && colony.stock_of(Material::Planks, wood) >= planks_needed)
+                .then(|| fetch(Material::Planks, 64))
+                .flatten()
+                .or_else(|| fetch(Material::Log, CRAFT_LOGS));
+            if let Some((chest, errand)) = errand {
+                return Ok(self.errand(chest, errand));
             }
-            return Err("no wood to make it from: no logs or planks in pockets or the stockpile".into());
+            let of = wood.map_or(String::new(), |w| format!("{w} "));
+            return Err(format!("no {of}wood to make it from: no {of}logs or planks in pockets or the stockpile"));
         };
         // Never more crafts than the wood we carry covers, or the crafter goes off to fetch
         // logs of exactly that wood and can loop on it forever.
@@ -771,12 +828,14 @@ impl Agent {
     fn find_grass(&self, senses: &Senses) -> Option<(i32, i32, i32)> {
         let colony = Colony::shared();
         let center = colony.farm_center().unwrap_or_else(|| senses.here());
+        // A whole plot takes more seeds than the grass right round it gives.
+        const RANGE: i32 = 32;
         let grass = [Block::SHORT_GRASS.id, Block::TALL_GRASS.id, Block::FERN.id];
         let mut found: Vec<(i32, (i32, i32, i32))> = Vec::new();
         {
             let view = senses.world.view();
-            for x in center.0 - 16..=center.0 + 16 {
-                for z in center.2 - 16..=center.2 + 16 {
+            for x in center.0 - RANGE..=center.0 + RANGE {
+                for z in center.2 - RANGE..=center.2 + RANGE {
                     for y in center.1 - 3..=center.1 + 4 {
                         let block = BlockStateId::new_or_air(view.block(x, y, z)).to_block();
                         if grass.contains(&block.id) && can_stand(&view, (x, y, z)) {
@@ -792,15 +851,15 @@ impl Agent {
 
     /// The planks to make stairs or a door from: a wood we carry `n` planks' worth of, in
     /// planks or logs. Prefers the wood of the roof `prefer` (a stairs item) already has.
-    fn wood_for(&self, senses: &Senses, n: u32, prefer: Option<u16>) -> Option<u16> {
-        pick_wood(senses.inventory, n, prefer)
+    fn wood_for(&self, senses: &Senses, n: u32, wood: Option<Wood>) -> Option<u16> {
+        pick_wood(senses.inventory, n, wood)
     }
 
-    /// The kind of log we carry most of.
-    fn log_for(&self, senses: &Senses) -> Option<u16> {
+    /// The log of `wood` we carry, or with no wood asked for, the kind we carry most of.
+    fn log_for(&self, senses: &Senses, wood: Option<Wood>) -> Option<u16> {
         let inventory = senses.inventory;
         inventory
-            .slots_with(|i| Material::Log.matches(i))
+            .slots_with(|i| Material::Log.matches_wood(i, wood))
             .into_iter()
             .map(|s| inventory.slot(s).item)
             .max_by_key(|&log| inventory.count(|i| i == log))
@@ -812,6 +871,8 @@ impl Agent {
         let colony = Colony::shared();
         let inventory = senses.inventory;
         let mut fetch = Vec::new();
+        // Logs fetched for planks of one wood must be of that wood.
+        let mut wood = None;
         for (ingredient, per_craft) in recipe.ingredients() {
             let needed = per_craft * times;
             let have = inventory.count(|i| ingredient.matches(i));
@@ -839,6 +900,9 @@ impl Agent {
                     {
                         return Some(craft_task(planks, lacking.div_ceil(4), None));
                     }
+                    if let Ingredient::Item(planks) = ingredient {
+                        wood = recipes::wood_of(planks);
+                    }
                     fetch.push((Material::Log, lacking.div_ceil(4)));
                 }
                 Ingredient::Any(Material::Stick) => {
@@ -852,11 +916,12 @@ impl Agent {
         }
         if !fetch.is_empty() {
             // Only worth a trip if the stockpile has the first thing we're missing.
-            let chest = colony.chest_with(fetch[0].0)?;
+            let chest = colony.chest_with_wood(fetch[0].0, wood)?;
             return Some(self.errand(chest, Errand {
                 deposit: false,
                 keep: Vec::new(),
                 withdraw: fetch,
+                wood,
                 take_all: false,
             }));
         }
@@ -896,7 +961,8 @@ impl Agent {
 }
 
 /// The planks we can make `n` of from what we carry: planks plus four per log of the same wood.
-fn pick_wood(inventory: &Inventory, n: u32, prefer: Option<u16>) -> Option<u16> {
+/// Only of `wood` if that's given; otherwise oak if we can, else what we have most of.
+fn pick_wood(inventory: &Inventory, n: u32, wood: Option<Wood>) -> Option<u16> {
     let mut woods: Vec<(u16, u32)> = Vec::new();
     let mut add = |planks: u16, count: u32| match woods.iter_mut().find(|(p, _)| *p == planks) {
         Some((_, total)) => *total += count,
@@ -912,13 +978,11 @@ fn pick_wood(inventory: &Inventory, n: u32, prefer: Option<u16>) -> Option<u16> 
             add(recipe.result, 4 * u32::from(stack.count));
         }
     }
-    let matches_roof = |planks: u16| {
-        prefer.is_some_and(|stairs| recipes::stairs(planks).is_some_and(|r| r.result == stairs))
-    };
+    let of = |planks: u16| recipes::wood_of(planks);
     woods
         .into_iter()
-        .filter(|&(_, total)| total >= n)
-        .max_by_key(|&(planks, total)| (matches_roof(planks), total, std::cmp::Reverse(planks)))
+        .filter(|&(planks, total)| total >= n && wood.is_none_or(|w| of(planks) == Some(w)))
+        .max_by_key(|&(planks, total)| (of(planks) == Some(recipes::PREFERRED_WOOD), total, std::cmp::Reverse(planks)))
         .map(|(planks, _)| planks)
 }
 
@@ -967,6 +1031,17 @@ mod tests {
         assert!(is_useful(Item::BREAD.id));
         assert!(!is_useful(Item::DIRT.id));
         assert!(!is_useful(Item::GRANITE.id));
+    }
+
+    #[test]
+    fn a_stack_partly_kept_is_not_handed_in_over_and_over() {
+        let mut inventory = Inventory::default();
+        inventory.set_hotbar(0, Stack { item: Item::BUCKET.id, count: 2 });
+        assert!(!carries_foreign_goods(&inventory, Role::Farmer), "the stack is kept whole");
+        inventory.set_hotbar(1, Stack { item: Item::WATER_BUCKET.id, count: 1 });
+        inventory.set_hotbar(2, Stack { item: Item::WATER_BUCKET.id, count: 1 });
+        assert!(carries_foreign_goods(&inventory, Role::Farmer), "the second full one goes in");
+        assert!(carries_foreign_goods(&inventory, Role::Miner));
     }
 
     #[test]
@@ -1047,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn crafts_from_logs_and_prefers_the_roof_wood() {
+    fn crafts_from_logs_of_the_buildings_wood() {
         // Four logs make 16 planks: enough for 6 although we carry no planks.
         let logs = inventory_of(&[(Item::BIRCH_LOG.id, 4)]);
         assert_eq!(pick_wood(&logs, 6, None), Some(Item::BIRCH_PLANKS.id));
@@ -1055,20 +1130,23 @@ mod tests {
         // Logs and planks of one wood add up.
         let mixed = inventory_of(&[(Item::BIRCH_LOG.id, 1), (Item::BIRCH_PLANKS.id, 3), (Item::OAK_PLANKS.id, 5)]);
         assert_eq!(pick_wood(&mixed, 6, None), Some(Item::BIRCH_PLANKS.id));
-        // The roof's wood wins even when there's more of another.
-        let both = inventory_of(&[(Item::OAK_LOG.id, 8), (Item::BIRCH_LOG.id, 2)]);
+        // Oak when there's enough of it, even with more of another.
+        let both = inventory_of(&[(Item::OAK_LOG.id, 2), (Item::BIRCH_LOG.id, 8)]);
         assert_eq!(pick_wood(&both, 6, None), Some(Item::OAK_PLANKS.id));
-        assert_eq!(pick_wood(&both, 6, Some(Item::BIRCH_STAIRS.id)), Some(Item::BIRCH_PLANKS.id));
+        // The building's wood or nothing.
+        assert_eq!(pick_wood(&both, 6, Some("birch")), Some(Item::BIRCH_PLANKS.id));
+        assert_eq!(pick_wood(&both, 6, Some("spruce")), None);
     }
 
     #[test]
     fn builds_with_the_plots_wood_when_carried() {
-        let inventory = inventory_of(&[(Item::OAK_STAIRS.id, 10), (Item::BIRCH_STAIRS.id, 3)]);
+        let inventory = inventory_of(&[(Item::BIRCH_STAIRS.id, 10), (Item::OAK_STAIRS.id, 3)]);
         let stairs = Material::WoodenStairs;
+        assert_eq!(block_item(&inventory, stairs, Some("birch")), Item::BIRCH_STAIRS.id);
+        // Nothing settled: oak first.
         assert_eq!(block_item(&inventory, stairs, None), Item::OAK_STAIRS.id);
-        assert_eq!(block_item(&inventory, stairs, Some(Item::BIRCH_STAIRS.id)), Item::BIRCH_STAIRS.id);
-        // Not carrying the roof's wood: use what we have rather than stall.
-        assert_eq!(block_item(&inventory, stairs, Some(Item::SPRUCE_STAIRS.id)), Item::OAK_STAIRS.id);
+        let birch = inventory_of(&[(Item::BIRCH_STAIRS.id, 10), (Item::SPRUCE_STAIRS.id, 3)]);
+        assert_eq!(block_item(&birch, stairs, None), Item::BIRCH_STAIRS.id);
     }
 
     #[test]

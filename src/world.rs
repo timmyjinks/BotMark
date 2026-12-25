@@ -591,10 +591,16 @@ pub fn move_player(
 /// A 3x3 chunk world of stone up to and including y=63, so players stand at y=64.
 #[cfg(test)]
 pub fn flat_test_world() -> World {
+    flat_test_world_of(1)
+}
+
+/// A flat test world reaching `reach` chunks out from the middle one.
+#[cfg(test)]
+pub fn flat_test_world_of(reach: i32) -> World {
     let world = World::default();
     let mut chunks = world.chunks.write().unwrap();
-    for cx in -1..=1 {
-        for cz in -1..=1 {
+    for cx in -reach..=reach {
+        for cz in -reach..=reach {
             let sections = (0..24)
                 .map(|i| Section::Uniform(if i < 8 { 1 } else { AIR }))
                 .collect();

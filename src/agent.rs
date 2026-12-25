@@ -14,7 +14,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockStateId};
 
-use crate::colony::{BuildJob, Colony, FarmJob, Role, StepKind, is_any_air, is_farmland, is_wheat, needs_clearing, support_face};
+use crate::colony::{BuildJob, Colony, FarmJob, Role, StepKind, is_any_air, is_farmland, is_water_source, is_wheat, needs_clearing, step_support, support_face};
 use crate::inventory::{HOTBAR_START, Inventory, MAIN_START, Stack};
 use crate::jobs::JobKind;
 use crate::pathfind::{self, Pos, can_stand, find_path, is_open, node_of};
@@ -30,6 +30,8 @@ const DIG_REACH: f64 = 5.0;
 /// How far from the eyes to a block's middle close work (digging, harvesting) is done: the
 /// block beside or in front, a couple up or down, not one across the room.
 const WORK_REACH: f64 = 3.2;
+/// How far from the eyes the server follows a bucket's aim: 4.5 blocks, less a margin.
+const BUCKET_REACH: f64 = 4.3;
 const PATH_BUDGET: usize = 4000;
 /// Ticks without reaching the next path node before the bot gives up on the path.
 const STALL_TICKS: u32 = 50;
@@ -139,6 +141,8 @@ pub enum Action {
     /// Accelerate towards a horizontal direction, scaled by `speed` (0-1).
     Walk { dir_x: f64, dir_z: f64, speed: f64 },
     Jump,
+    /// Let go of the surface and sink a little, to swim under something low.
+    Sink,
     Look { yaw: f32, pitch: f32 },
     StartDig { pos: Pos, face: u8 },
     FinishDig { pos: Pos, face: u8 },
@@ -154,6 +158,10 @@ pub enum Action {
     },
     /// Use the held item in the air, like eating.
     UseItem,
+    /// Use the held item looking exactly this way, as a bucket needs: the server works out
+    /// from the look what it takes water from or pours it onto. `Look` turns the head over
+    /// several ticks, so it may not be there yet.
+    UseAimed { yaw: f32, pitch: f32 },
     Click {
         window: i32,
         state_id: i32,
@@ -211,6 +219,8 @@ pub struct Errand {
     pub deposit: bool,
     pub keep: Vec<(Material, u32)>,
     pub withdraw: Vec<(Material, u32)>,
+    /// Withdraw only this wood of what comes in woods: the wood of the building it's for.
+    pub wood: Option<crate::recipes::Wood>,
     /// Take everything the chest holds, as far as pockets allow.
     pub take_all: bool,
 }
@@ -278,7 +288,7 @@ pub(crate) fn furnace_step(container: &[Stack], inventory: &Inventory, load: &Fu
 
 /// The pocket slots a deposit keeps: whole stacks of each kept material up to its amount, the
 /// best tools first, so a bot hands in its old pickaxe and not the iron one it just fetched.
-fn kept_slots(inventory: &Inventory, keep: &[(Material, u32)]) -> Vec<usize> {
+pub(crate) fn kept_slots(inventory: &Inventory, keep: &[(Material, u32)]) -> Vec<usize> {
     let mut kept: Vec<usize> = Vec::new();
     for &(material, n) in keep {
         let mut slots = inventory.slots_with(|i| material.matches(i));
@@ -799,7 +809,10 @@ impl Agent {
             return Some(self.rest());
         }
         // Drop what nobody uses, so pockets don't fill with dirt and flowers.
-        if let Some(&junk) = inventory.slots_with(|i| !crate::roles::is_useful(i)).first() {
+        // Farmers levelling a plot fill its dips with the dirt they dig.
+        let keeps_dirt = self.role == Role::Farmer && colony.dirt_wanted();
+        let junk = |i: u16| !crate::roles::is_useful(i) && !(keeps_dirt && Material::Dirt.matches(i));
+        if let Some(&junk) = inventory.slots_with(junk).first() {
             actions.push(Action::Click {
                 window: 0,
                 state_id: inventory.state_id,
@@ -1013,9 +1026,15 @@ impl Agent {
         upright: bool,
         actions: &mut Vec<Action>,
     ) -> bool {
-        let Some((against, face)) = support_face(&senses.world.view(), target, !upright) else {
+        let Some(support) = support_face(&senses.world.view(), target, !upright) else {
             return false;
         };
+        self.use_against(senses, support, yaw, actions);
+        true
+    }
+
+    /// Uses the held item on face `face` of block `against`, looking along `yaw` if given.
+    fn use_against(&self, senses: &Senses, (against, face): (Pos, u8), yaw: Option<f32>, actions: &mut Vec<Action>) {
         let cursor = face_point(face);
         let point = (
             f64::from(against.0) + f64::from(cursor.0),
@@ -1034,7 +1053,6 @@ impl Agent {
             yaw,
         });
         actions.push(Action::Swing);
-        true
     }
 
     /// Uses the held item on the top of block `pos`, like a hoe on soil or seeds on farmland.
@@ -1373,8 +1391,8 @@ impl Agent {
         if done {
             colony.release_build(job);
             // Keep building straight away while we have materials.
-            return match colony.claim_build(senses.world, self.id, senses.pos, |m| {
-                senses.inventory.count(|i| m.matches(i)) > 0
+            return match colony.claim_build(senses.world, self.id, senses.pos, |m, wood| {
+                senses.inventory.count(|i| m.matches_wood(i, wood)) > 0
             }) {
                 Some(next) => self.start_build(next),
                 None => self.rest(),
@@ -1448,7 +1466,8 @@ impl Agent {
                 }
             },
             StepKind::Place(material, facing) => {
-                if senses.inventory.count(|i| material.matches(i)) == 0 {
+                let wood = colony.wood_of_plot(job.plot);
+                if senses.inventory.count(|i| material.matches_wood(i, wood)) == 0 {
                     colony.release_build(job);
                     return self.rest();
                 }
@@ -1472,12 +1491,8 @@ impl Agent {
                         attempts: attempts + 1,
                     };
                 }
-                // Stick to the wood the plot is already made of, else our largest stack.
-                let item = crate::roles::block_item(
-                    senses.inventory,
-                    material,
-                    colony.wood_of_plot(job.plot),
-                );
+                // The wood the plot is made of; if that isn't settled, oak, else our largest stack.
+                let item = crate::roles::block_item(senses.inventory, material, wood);
                 if !self.hold(senses.inventory, |i| i == item, actions) {
                     return Task::Build {
                         job,
@@ -1486,12 +1501,15 @@ impl Agent {
                         attempts,
                     };
                 }
-                let upright = facing.is_some();
-                if !self.use_on(senses, target, facing.map(|f| f.yaw()), upright, actions) {
+                // Logs lie along their facing, which comes from the face they go against, not
+                // from where the bot looks.
+                let yaw = facing.filter(|_| material != Material::Log).map(|f| f.yaw());
+                let Some(support) = step_support(&senses.world.view(), target, material, facing) else {
                     colony.fail_build(job);
                     return self.rest();
-                }
-                if material == Material::WoodenStairs {
+                };
+                self.use_against(senses, support, yaw, actions);
+                if material.is_wood() {
                     colony.note_wood(job.plot, item);
                 }
                 Task::Build {
@@ -1653,6 +1671,10 @@ impl Agent {
                 FarmJob::Till(_) => is_farmland(view.block(soil.0, soil.1, soil.2)),
                 FarmJob::Plant(_) => is_wheat(view.block(crop.0, crop.1, crop.2)),
                 FarmJob::Harvest(_) => is_open(view.block(crop.0, crop.1, crop.2)),
+                FarmJob::Shave(_) | FarmJob::DigDirt(_) | FarmJob::DigHole(_) => is_open(view.block(soil.0, soil.1, soil.2)),
+                FarmJob::FillIn(_) => !is_open(view.block(soil.0, soil.1, soil.2)),
+                FarmJob::FillBucket(_) => senses.inventory.count(|i| Material::WaterBucket.matches(i)) > 0,
+                FarmJob::PlaceWater(_) => is_water_source(view.block(soil.0, soil.1, soil.2)),
             }
         };
         if view_done && dig.is_none() {
@@ -1660,6 +1682,12 @@ impl Agent {
             colony.farm_worked(job);
             if attempts > 0 {
                 log::debug!("Bot {}: {job:?} worked after {attempts} tries", self.id);
+            }
+            // A full bucket goes to the plot that waits for it before anything else.
+            let full = senses.inventory.count(|i| Material::WaterBucket.matches(i)) > 0;
+            if full && let Some(next) = colony.claim_pour(senses.world, self.id, senses.pos) {
+                self.route = None;
+                return Task::Farm { job: next, dig: None, wait: 0, attempts: 0 };
             }
             // Next job straight away. Farmland just tilled is planted first, before it has a
             // chance to dry back to dirt.
@@ -1677,6 +1705,7 @@ impl Agent {
             };
         }
         if let Some(dig) = dig {
+            let dug = dig.pos;
             return match self.dig(senses, dig, actions) {
                 DigResult::Digging(dig) => Task::Farm {
                     job,
@@ -1691,16 +1720,24 @@ impl Agent {
                     colony.release_farm(job);
                     colony.farm_worked(job);
                     self.route = None;
-                    let field: Vec<Pos> = colony.farm_soil().into_iter().map(|s| (s.0, s.1 + 1, s.2)).collect();
+                    let field: Vec<Pos> = colony.farm_soil_near(soil).into_iter().map(|s| (s.0, s.1 + 1, s.2)).collect();
                     let at = {
                         let view = senses.world.view();
                         pickup_spot(&view, crop, &field)
                     };
                     Task::Collect { at, ticks: 20, tree: None }
                 }
+                // Ground dug off a plot, or for its dips: pick the dirt up.
+                DigResult::Done if matches!(job, FarmJob::Shave(p) | FarmJob::DigDirt(p) if p == dug) => {
+                    colony.release_farm(job);
+                    colony.farm_worked(job);
+                    self.route = None;
+                    Task::Collect { at: soil, ticks: 10, tree: None }
+                }
+                DigResult::Done if matches!(job, FarmJob::DigHole(p) if p == dug) => Task::Farm { job, dig: None, wait: 0, attempts },
                 // Cleared grass off the soil: it may have dropped seeds, for whoever passes.
                 DigResult::Done => {
-                    colony.note_drop(crop);
+                    colony.note_drop(dug);
                     Task::Farm {
                         job,
                         dig: None,
@@ -1739,10 +1776,16 @@ impl Agent {
             colony.fail_farm(job);
             return self.rest();
         }
+        if matches!(job, FarmJob::FillBucket(_) | FarmJob::PlaceWater(_)) {
+            return self.use_bucket(senses, job, attempts, actions);
+        }
+        if let FarmJob::FillIn(_) = job {
+            return self.fill_dip(senses, job, attempts, actions);
+        }
         let target = if matches!(job, FarmJob::Harvest(_)) { crop } else { soil };
         // Stand beside the field, not on it: landing on farmland from a jump or a drop
         // tramples it back to dirt. Only if nowhere off the field is in reach, stand on it.
-        let mut field: Vec<Pos> = colony.farm_soil().into_iter().map(|s| (s.0, s.1 + 1, s.2)).collect();
+        let mut field: Vec<Pos> = colony.farm_soil_near(soil).into_iter().map(|s| (s.0, s.1 + 1, s.2)).collect();
         if !field.contains(&crop) {
             field.push(crop);
         }
@@ -1770,8 +1813,8 @@ impl Agent {
         let tool: fn(u16) -> bool = match job {
             FarmJob::Till(_) => |i| Material::Hoe.matches(i),
             FarmJob::Plant(_) => |i| Material::Seeds.matches(i),
-            FarmJob::Harvest(_) => {
-                return match self.new_dig(senses, crop) {
+            _ => {
+                return match self.new_dig(senses, target) {
                     Some(dig) => Task::Farm {
                         job,
                         dig: Some(dig),
@@ -1827,6 +1870,87 @@ impl Agent {
             dig: None,
             wait: 8,
             attempts: attempts + 1,
+        }
+    }
+
+    /// Puts a block of dirt in a plot's dip.
+    fn fill_dip(&mut self, senses: &Senses, job: FarmJob, attempts: u32, actions: &mut Vec<Action>) -> Task {
+        let colony = Colony::shared();
+        let dip = job.soil();
+        let again = |wait: u32, attempts: u32| Task::Farm { job, dig: None, wait, attempts };
+        if senses.inventory.count(|i| Material::Dirt.matches(i)) == 0 {
+            colony.release_farm(job);
+            return self.rest();
+        }
+        match self.travel(senses, Goal::Reach(dip), &[], actions) {
+            Travel::Walking => return again(0, attempts),
+            Travel::Failed => {
+                log::debug!("Bot {}: giving up on {job:?}: no way to get within reach", self.id);
+                colony.fail_farm(job);
+                return self.rest();
+            }
+            Travel::Arrived => {}
+        }
+        if let Some(nudge) = self.step_out_of(senses, dip) {
+            actions.push(nudge);
+            return again(0, attempts);
+        }
+        if colony.bot_in(self.id, dip) {
+            return again(10, attempts + 1);
+        }
+        if !self.hold(senses.inventory, |i| Material::Dirt.matches(i), actions) {
+            return again(if matches!(actions.last(), Some(Action::Click { .. })) { 5 } else { 1 }, attempts);
+        }
+        if !self.use_on(senses, dip, None, false, actions) {
+            colony.fail_farm(job);
+            return self.rest();
+        }
+        again(10, attempts + 1)
+    }
+
+    /// Fills a bucket from the water at the job's block, or pours one into the hole there.
+    fn use_bucket(&mut self, senses: &Senses, job: FarmJob, attempts: u32, actions: &mut Vec<Action>) -> Task {
+        let colony = Colony::shared();
+        let target = job.soil();
+        let filling = matches!(job, FarmJob::FillBucket(_));
+        let again = |wait: u32, attempts: u32| Task::Farm { job, dig: None, wait, attempts };
+        let bucket: fn(u16) -> bool = if filling { |i| Material::Bucket.matches(i) } else { |i| Material::WaterBucket.matches(i) };
+        if senses.inventory.count(bucket) == 0 {
+            colony.release_farm(job);
+            return self.rest();
+        }
+        match self.travel(senses, Goal::Work(target), &[], actions) {
+            Travel::Walking => return again(0, attempts),
+            Travel::Failed => {
+                log::debug!("Bot {}: giving up on {job:?}: no way to get within reach", self.id);
+                colony.fail_farm(job);
+                return self.rest();
+            }
+            Travel::Arrived => {}
+        }
+        if !self.hold(senses.inventory, bucket, actions) {
+            return again(if matches!(actions.last(), Some(Action::Click { .. })) { 5 } else { 3 }, attempts);
+        }
+        let aim = bucket_aim(&senses.world.view(), senses.eyes(), target, filling);
+        match aim {
+            Ok((yaw, pitch)) => {
+                actions.push(Action::UseAimed { yaw, pitch });
+                actions.push(Action::Swing);
+                again(12, attempts + 1)
+            }
+            // Tall grass or the like in the way of the bucket: break it.
+            Err(Some(cell)) if needs_clearing(senses.world.block(cell.0, cell.1, cell.2)) => match self.new_dig(senses, cell) {
+                Some(dig) => Task::Farm { job, dig: Some(dig), wait: 0, attempts: attempts + 1 },
+                None => {
+                    colony.fail_farm(job);
+                    self.rest()
+                }
+            },
+            Err(blocker) => {
+                log::debug!("Bot {}: giving up on {job:?} from {:.2?}: {blocker:?} is in the way", self.id, senses.pos);
+                colony.fail_farm(job);
+                self.rest()
+            }
         }
     }
 
@@ -1934,12 +2058,34 @@ impl Agent {
                     }
                 }
                 for &(material, wanted) in &errand.withdraw {
-                    let mut have = senses.inventory.count(|i| material.matches(i));
+                    let mut have = senses.inventory.count(|i| material.matches_wood(i, errand.wood));
                     for (slot, stack) in window.slots[..container].iter().enumerate() {
                         if have >= wanted {
                             break;
                         }
-                        if !stack.is_empty() && material.matches(stack.item) {
+                        if !stack.is_empty() && material.matches_wood(stack.item, errand.wood) {
+                            // One bucket off a stack of them, so there's one for every farmer:
+                            // pick the stack up, put one down in a free pocket, and put it back.
+                            if material == Material::Bucket
+                                && u32::from(stack.count) > wanted - have
+                                && let Some(pocket) = (MAIN_START..HOTBAR_START + 9).find(|&s| senses.inventory.slot(s).is_empty())
+                            {
+                                let clicks_of = std::iter::once((slot, 0))
+                                    .chain((have..wanted).map(|_| (window.player_slot(pocket), 1)))
+                                    .chain([(slot, 0)]);
+                                for (slot, button) in clicks_of {
+                                    actions.push(Action::Click {
+                                        window: window.id,
+                                        state_id: window.state_id,
+                                        slot: slot as i16,
+                                        button,
+                                        mode: ClickMode::Pickup,
+                                    });
+                                }
+                                clicks += 1;
+                                have = wanted;
+                                continue;
+                            }
                             click(slot, actions);
                             clicks += 1;
                             have += u32::from(stack.count);
@@ -2324,7 +2470,14 @@ impl Agent {
                 }
             };
         }
-        let here = senses.here();
+        // On the way up to a step, keep heading for it: only on landing can we tell whether
+        // that was the way out.
+        let airborne = !senses.on_ground && !senses.in_water;
+        let here = if airborne { from } else { senses.here() };
+        if here.1 > from.1 && steps < 8 && boxed_in(&senses.world.view(), here) {
+            // Up a block, but still in the same hole or on the same ledge: cut the next step.
+            return Task::Escape { dig: None, steps, from: here };
+        }
         if here.1 > from.1 {
             // Up a block: see whether we can walk from here.
             self.stuck = 0;
@@ -2373,7 +2526,7 @@ impl Agent {
                 speed: 1.0,
             });
             actions.push(Action::Jump);
-            return Task::Escape { dig: None, steps: steps + 1, from };
+            return Task::Escape { dig: None, steps: steps + u32::from(!airborne), from };
         }
         // Every way out is one we failed at: the next escape tries them all again.
         self.escape_failed.clear();
@@ -2450,10 +2603,7 @@ impl Agent {
                 log::debug!("Bot {} found no path to {goal:?} from {here:?}", self.id);
                 // An unreachable goal is one thing; being unable to go anywhere is another.
                 let view = senses.world.view();
-                let boxed_in = find_path(&view, here, here, 300, |pos| {
-                    (pos.0 - here.0).abs().max((pos.2 - here.2).abs()) >= 4
-                })
-                .is_none_or(|path| !path.complete);
+                let boxed_in = boxed_in(&view, here);
                 // Boxed in counts fast; nowhere being reachable for a while counts too.
                 self.stuck += if boxed_in { 2 } else { 1 };
                 self.route = None;
@@ -2588,7 +2738,23 @@ impl Agent {
         let climbing = next.1 > here.1 && horizontal < 1.4;
         // Swimmers keep their head up and climb out onto the bank.
         let swimming_up = senses.in_water && next.1 >= here.1;
-        if (climbing || swimming_up || (senses.horizontal_collision && horizontal > 0.4))
+        // Bumping into something, hop over it, unless the way on is too low to jump under:
+        // there a hop hits the ceiling, which is another bump, and so on for ever.
+        let bumped = senses.horizontal_collision
+            && horizontal > 0.4
+            && is_open(senses.world.view().block(next.0, next.1 + 2, next.2));
+        // Bobbing at the surface takes a block more room overhead than swimming level with it,
+        // so go down to pass a ledge that hangs low over the water.
+        let low_ahead = senses.in_water && {
+            let view = senses.world.view();
+            let (nx, ny, nz) = next;
+            pathfind::is_water(view.block(nx, ny, nz))
+                && !pathfind::is_water(view.block(nx, ny + 1, nz))
+                && !is_open(view.block(nx, ny + 2, nz))
+        };
+        if low_ahead && senses.pos.1 > f64::from(next.1) + 0.05 {
+            actions.push(Action::Sink);
+        } else if (climbing || swimming_up || bumped)
             && (senses.on_ground || senses.in_water)
         {
             actions.push(Action::Jump);
@@ -2608,6 +2774,12 @@ enum DigResult {
     Digging(Dig),
     Done,
     Failed,
+}
+
+/// Whether there's no walking even a few blocks away from `here`.
+fn boxed_in(view: &world::WorldView, here: Pos) -> bool {
+    find_path(view, here, here, 300, |pos| (pos.0 - here.0).abs().max((pos.2 - here.2).abs()) >= 4)
+        .is_none_or(|path| !path.complete)
 }
 
 /// Reflex: a shut door on the next two nodes of a route, feet or head high. Open ones are left
@@ -2864,6 +3036,61 @@ fn first_in_the_way(view: &world::WorldView, eyes: (f64, f64, f64), target: Pos)
     })
 }
 
+/// What a bucket used from `eyes` towards `to` meets, worked out as the server does: the first
+/// block on the line that isn't air or water, or with `scoop`, still water too. With it, the
+/// cell the line came from, which is where water is poured. Plants count as whole blocks.
+fn bucket_hits(view: &world::WorldView, eyes: (f64, f64, f64), to: (f64, f64, f64), scoop: bool) -> Option<(Pos, Pos)> {
+    const STEP: f64 = 0.01;
+    /// How high still water stands in its block, with air above.
+    const SURFACE: f64 = 8.0 / 9.0;
+    let length = distance(eyes, to).max(1e-6);
+    let along = |a: f64, b: f64, d: f64| a + (b - a) * d / length;
+    let cell_of = |p: (f64, f64, f64)| (p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32);
+    let mut last = cell_of(eyes);
+    for i in 1..=(BUCKET_REACH / STEP) as i32 {
+        let d = f64::from(i) * STEP;
+        let p = (along(eyes.0, to.0, d), along(eyes.1, to.1, d), along(eyes.2, to.2, d));
+        let cell = cell_of(p);
+        let state = view.block(cell.0, cell.1, cell.2);
+        if is_any_air(state) {
+            last = cell;
+        } else if pathfind::is_water(state) {
+            let covered = pathfind::is_water(view.block(cell.0, cell.1 + 1, cell.2));
+            if scoop && is_water_source(state) && (covered || p.1 - p.1.floor() <= SURFACE) {
+                return Some((cell, last));
+            }
+            last = cell;
+        } else {
+            return Some((cell, last));
+        }
+    }
+    None
+}
+
+/// The yaw and pitch that make a bucket used from `eyes` scoop the water at `target`, or pour
+/// into the hole there. Failing that, what's in the way.
+fn bucket_aim(view: &world::WorldView, eyes: (f64, f64, f64), target: Pos, scoop: bool) -> Result<(f32, f32), Option<Pos>> {
+    let (x, y, z) = (f64::from(target.0), f64::from(target.1), f64::from(target.2));
+    let points: Vec<(f64, f64, f64)> = if scoop {
+        [(0.5, 0.5), (0.3, 0.3), (0.7, 0.7), (0.3, 0.7), (0.7, 0.3)].into_iter().map(|(dx, dz)| (x + dx, y + 0.6, z + dz)).collect()
+    } else {
+        // The hole's floor, then its walls.
+        std::iter::once((x + 0.5, y - 0.05, z + 0.5))
+            .chain([0.3, 0.6, 0.8].into_iter().flat_map(|up| {
+                [(1.05, 0.5), (-0.05, 0.5), (0.5, 1.05), (0.5, -0.05)].map(|(dx, dz)| (x + dx, y + up, z + dz))
+            }))
+            .collect()
+    };
+    let hits = |to| bucket_hits(view, eyes, to, scoop);
+    let good = |&to: &(f64, f64, f64)| hits(to).is_some_and(|(hit, from)| if scoop { hit == target } else { from == target });
+    points
+        .iter()
+        .copied()
+        .find(good)
+        .map(|to| look_at(eyes, to))
+        .ok_or_else(|| hits(points[0]).map(|(hit, _)| hit))
+}
+
 /// What a lumberjack may break to get at a tree: leaves, wood and natural ground. Never
 /// anything built, nor stone, ore or the like.
 fn clearable(state: u16) -> bool {
@@ -3046,7 +3273,7 @@ mod tests {
                         pos.0 += dir_x * 0.2 * speed;
                         pos.2 += dir_z * 0.2 * speed;
                     }
-                    Action::Jump => {}
+                    Action::Jump | Action::Sink => {}
                     // Breaking blocks happens at once in this world.
                     Action::FinishDig { pos: block, .. } | Action::StartDig { pos: block, .. }
                         if BlockStateId::new_or_air(world.block(block.0, block.1, block.2))
@@ -3366,6 +3593,93 @@ mod tests {
         assert!(dir_x < 0.0);
     }
 
+    #[test]
+    fn does_not_hop_under_a_low_ceiling() {
+        let hops = |ceiling: bool| {
+            let world = flat_test_world();
+            if ceiling {
+                world.set_block(1, 66, 0, 1);
+            }
+            let empty = Inventory::default();
+            let mut agent = Agent::new();
+            let senses = Senses { horizontal_collision: true, pos: (0.5, 64.0, 0.5), ..senses_at(&world, &empty, false, 20) };
+            let mut actions = Vec::new();
+            agent.travel(&senses, Goal::Reach((8, 64, 0)), &[], &mut actions);
+            assert!(actions.iter().any(|a| matches!(a, Action::Walk { .. })));
+            actions.iter().any(|a| matches!(a, Action::Jump))
+        };
+        assert!(hops(false), "bumping into something, it hops");
+        assert!(!hops(true), "a hop would only hit the ceiling");
+    }
+
+    #[test]
+    fn dips_under_a_ledge_low_over_the_water() {
+        let world = flat_test_world();
+        let water = Block::WATER.default_state.id.as_u16();
+        // A walled channel with a ledge over its middle, one block of air above the water.
+        for x in 0..=6 {
+            for y in 63..=66 {
+                world.set_block(x, y, -1, 1);
+                world.set_block(x, y, 1, 1);
+            }
+            world.set_block(x, 63, 0, water);
+        }
+        for y in 63..=66 {
+            world.set_block(-1, y, 0, 1);
+        }
+        world.set_block(1, 65, 0, 1);
+        let empty = Inventory::default();
+        let swim = |y: f64| {
+            let mut agent = Agent::new();
+            let senses = Senses { on_ground: false, pos: (0.5, y, 0.5), ..senses_at(&world, &empty, true, 20) };
+            let mut actions = Vec::new();
+            agent.travel(&senses, Goal::Reach((12, 64, 0)), &[], &mut actions);
+            let has = |f: fn(&Action) -> bool| actions.iter().any(f);
+            (has(|a| matches!(a, Action::Sink)), has(|a| matches!(a, Action::Jump)))
+        };
+        assert_eq!(swim(63.4), (true, false), "too high to fit under it");
+        assert_eq!(swim(62.9), (false, true), "low enough: hold that height");
+        world.set_block(1, 65, 0, 0);
+        assert_eq!(swim(63.4), (false, true), "nothing overhead: stay up");
+    }
+
+    #[test]
+    fn an_escape_goes_on_until_it_is_really_out() {
+        let world = flat_test_world();
+        // A shaft with a step in it: up on the step, it's still a hole.
+        for x in -3..=3 {
+            for z in -3..=3 {
+                for y in 64..=67 {
+                    world.set_block(x, y, z, 1);
+                }
+            }
+        }
+        for y in 65..=67 {
+            world.set_block(0, y, 0, 0);
+            world.set_block(1, y, 0, 0);
+        }
+        let empty = Inventory::default();
+        let on_step = Senses { pos: (0.5, 65.0, 0.5), ..senses_at(&world, &empty, false, 20) };
+        let mut agent = Agent::new();
+        let task = agent.escape(&on_step, None, 1, (1, 64, 0), &mut Vec::new());
+        assert!(matches!(task, Task::Escape { from: (0, 65, 0), .. }), "{task:?}");
+        // Halfway up to the step, it carries on towards it.
+        let rising = Senses { on_ground: false, pos: (1.4, 64.8, 0.5), ..senses_at(&world, &empty, false, 20) };
+        let mut actions = Vec::new();
+        world.set_block(1, 64, 0, 0);
+        // The step is the only side that can be climbed.
+        for (x, z) in [(2, 0), (1, 1), (1, -1)] {
+            world.set_block(x, 65, z, Block::BEDROCK.default_state.id.as_u16());
+        }
+        let task = agent.escape(&rising, None, 1, (1, 64, 0), &mut actions);
+        assert!(matches!(task, Task::Escape { steps: 1, from: (1, 64, 0), .. }), "{task:?}");
+        assert!(actions.iter().any(|a| matches!(a, Action::Walk { .. })), "{actions:?}");
+        let open = flat_test_world();
+        let outside = Senses { pos: (0.5, 64.0, 0.5), ..senses_at(&open, &empty, false, 20) };
+        let task = agent.escape(&outside, None, 1, (1, 63, 0), &mut Vec::new());
+        assert!(!matches!(task, Task::Escape { .. }), "{task:?}");
+    }
+
     fn senses_at<'a>(world: &'a World, inventory: &'a Inventory, in_water: bool, food: u32) -> Senses<'a> {
         Senses {
             world,
@@ -3531,6 +3845,133 @@ mod tests {
         // Hemmed in by more of the field, it stands on the crop's own block.
         let field = [(20, 64, 0), (21, 64, 0), (19, 64, 0), (20, 64, 1), (20, 64, -1)];
         assert_eq!(pickup_spot(&world.view(), (20, 64, 0), &field), (20, 64, 0));
+    }
+
+    #[test]
+    fn a_bucket_is_aimed_as_the_server_follows_it() {
+        let world = flat_test_world();
+        let water = Block::WATER.default_state.id.as_u16();
+        let hole = (20, 63, 0);
+        // What a look meets, worked out from its angles alone.
+        let follow = |eyes: (f64, f64, f64), (yaw, pitch): (f32, f32), scoop: bool| {
+            let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+            let to = (eyes.0 - yaw.sin() * pitch.cos(), eyes.1 - pitch.sin(), eyes.2 + yaw.cos() * pitch.cos());
+            bucket_hits(&world.view(), eyes, to, scoop)
+        };
+        // From anywhere a bot may stand beside the hole or a block further off.
+        let spots: Vec<(f64, f64, f64)> = [(-1.9, 0.5), (-1.0, 0.1), (-0.5, 0.5), (-0.1, 0.9), (0.5, 1.5), (1.4, -0.4), (2.3, 0.5)]
+            .into_iter()
+            .map(|(dx, dz)| (20.0 + dx, 64.0 + EYE_HEIGHT, dz))
+            .collect();
+        world.set_block(hole.0, hole.1, hole.2, 0);
+        for &eyes in &spots {
+            let aim = bucket_aim(&world.view(), eyes, hole, false).unwrap_or_else(|b| panic!("no aim from {eyes:?}: {b:?}"));
+            assert_eq!(follow(eyes, aim, false).unwrap().1, hole, "from {eyes:?}");
+        }
+        world.set_block(hole.0, hole.1, hole.2, water);
+        for &eyes in &spots {
+            let aim = bucket_aim(&world.view(), eyes, hole, true).unwrap();
+            assert_eq!(follow(eyes, aim, true).unwrap().0, hole, "from {eyes:?}");
+        }
+        // Running water isn't scooped, and grass over it is in the way.
+        world.set_block(hole.0, hole.1, hole.2, Block::WATER.states[2].id.as_u16());
+        assert!(bucket_aim(&world.view(), spots[0], hole, true).is_err());
+        world.set_block(hole.0, hole.1, hole.2, 0);
+        world.set_block(hole.0, hole.1 + 1, hole.2, Block::SHORT_GRASS.default_state.id.as_u16());
+        assert_eq!(bucket_aim(&world.view(), spots[2], hole, false), Err(Some((20, 64, 0))));
+    }
+
+    /// A farmer who stands still and does one farm job, with a server that handles buckets,
+    /// dirt and digging. Returns what's in the farmer's hand at the end.
+    fn water_work(world: &World, agent: &mut Agent, inventory: &mut Inventory, job: FarmJob, done: impl Fn(&World, &Inventory) -> bool) -> u16 {
+        agent.founded = true;
+        agent.task = Task::Farm { job, dig: None, wait: 0, attempts: 0 };
+        for _ in 0..200 {
+            if done(world, inventory) {
+                return inventory.held().item;
+            }
+            let senses = Senses { pos: (19.5, 64.0, 0.5), ..senses_at(world, inventory, false, 20) };
+            let eyes = senses.eyes();
+            for action in agent.tick(&senses) {
+                match action {
+                    Action::SelectSlot(slot) => inventory.selected = slot,
+                    Action::FinishDig { pos, .. } => world.set_block(pos.0, pos.1, pos.2, 0),
+                    Action::UseOn { against, face: 1, .. } if inventory.held().item == Item::DIRT.id => {
+                        world.set_block(against.0, against.1 + 1, against.2, Block::DIRT.default_state.id.as_u16());
+                    }
+                    Action::UseAimed { yaw, pitch } => {
+                        let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+                        let to = (eyes.0 - yaw.sin() * pitch.cos(), eyes.1 - pitch.sin(), eyes.2 + yaw.cos() * pitch.cos());
+                        let slot = inventory.selected;
+                        let empty = Material::Bucket.matches(inventory.held().item);
+                        let Some((hit, from)) = bucket_hits(&world.view(), eyes, to, empty) else { continue };
+                        if empty && is_water_source(world.block(hit.0, hit.1, hit.2)) {
+                            world.set_block(hit.0, hit.1, hit.2, 0);
+                            inventory.set_hotbar(slot, Stack { item: Item::WATER_BUCKET.id, count: 1 });
+                        } else if Material::WaterBucket.matches(inventory.held().item) {
+                            world.set_block(from.0, from.1, from.2, Block::WATER.default_state.id.as_u16());
+                            inventory.set_hotbar(slot, Stack { item: Item::BUCKET.id, count: 1 });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("{job:?} never got done; task {:?}", agent.task);
+    }
+
+    #[test]
+    fn a_farmer_digs_the_hole_fills_a_bucket_and_pours_it_in() {
+        let world = flat_test_world();
+        let (water, hole) = ((20, 63, 0), (18, 63, 0));
+        world.set_block(water.0, water.1, water.2, Block::WATER.default_state.id.as_u16());
+        world.set_block(hole.0, hole.1, hole.2, Block::DIRT.default_state.id.as_u16());
+        let mut inventory = Inventory::default();
+        inventory.set_hotbar(3, Stack { item: Item::BUCKET.id, count: 1 });
+        inventory.set_hotbar(4, Stack { item: Item::DIRT.id, count: 2 });
+        let mut agent = Agent::new();
+        water_work(&world, &mut agent, &mut inventory, FarmJob::DigHole(hole), |w, _| w.block(hole.0, hole.1, hole.2) == 0);
+        let held = water_work(&world, &mut agent, &mut inventory, FarmJob::FillBucket(water), |_, i| {
+            i.count(|item| Material::WaterBucket.matches(item)) == 1
+        });
+        assert_eq!(held, Item::WATER_BUCKET.id);
+        let held = water_work(&world, &mut agent, &mut inventory, FarmJob::PlaceWater(hole), |w, _| {
+            is_water_source(w.block(hole.0, hole.1, hole.2))
+        });
+        assert_eq!(held, Item::BUCKET.id);
+        // The dry hole left where the water was is a dip like any other. (Throwing dirt away is
+        // for bots that aren't levelling; this goes straight to the job.)
+        let pos = (19.5, 64.0, 0.5);
+        let mut actions = Vec::new();
+        inventory.selected = 4;
+        let senses = Senses { pos, ..senses_at(&world, &inventory, false, 20) };
+        let task = agent.farm(&senses, FarmJob::FillIn(water), None, 0, 0, &mut actions);
+        assert!(matches!(task, Task::Farm { attempts: 1, .. }), "{task:?}");
+        assert!(actions.iter().any(|a| matches!(a, Action::UseOn { against: (20, 62, 0), face: 1, .. })), "{actions:?}");
+    }
+
+    #[test]
+    fn one_bucket_is_taken_off_a_stack_of_them() {
+        let world = flat_test_world();
+        let mut inventory = Inventory::default();
+        inventory.set_hotbar(0, stack(Item::STONE_HOE.id, 1));
+        let mut slots = vec![Stack::default(); 27 + 36];
+        slots[4] = stack(Item::BUCKET.id, 3);
+        inventory.open = Some(crate::inventory::Window { id: 7, loaded: true, slots, state_id: 9 });
+        let errand = Errand { withdraw: vec![(Material::Bucket, 1)], ..Errand::default() };
+        let mut actions = Vec::new();
+        let mut agent = Agent::new();
+        // A chest of its own, as the colony is shared between tests.
+        agent.chest(&senses_at(&world, &inventory, false, 20), (9100, 64, 9100), errand, Stage::Working, &mut actions);
+        let clicks: Vec<(i16, i8, ClickMode)> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Click { window: 7, slot, button, mode, .. } => Some((*slot, *button, *mode)),
+                _ => None,
+            })
+            .collect();
+        // Pick the stack up, put one down in the first free pocket, put the rest back.
+        assert_eq!(clicks, [(4, 0, ClickMode::Pickup), (27, 1, ClickMode::Pickup), (4, 0, ClickMode::Pickup)]);
     }
 
     #[test]
