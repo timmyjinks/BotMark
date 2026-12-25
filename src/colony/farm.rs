@@ -801,6 +801,7 @@ fn fence(state: &mut ColonyState, view: &WorldView) {
             style: Style::Grid,
             origin,
             steps,
+            scaffold: Vec::new(),
             claims: Claims::default(),
             finished: false,
             resume: None,

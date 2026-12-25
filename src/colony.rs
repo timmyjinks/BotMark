@@ -296,6 +296,8 @@ struct Plot {
     /// The north-west corner of the building at floor level.
     origin: Pos,
     steps: Vec<Step>,
+    /// Where the scaffold for the roof goes, while it's needed; see `pending`.
+    scaffold: Vec<Pos>,
     claims: Claims,
     finished: bool,
     /// Planned in an earlier run and picked up again: its steps are worked out, facing this
@@ -314,22 +316,42 @@ impl Plot {
             && z < self.origin.2 + self.style.size() + margin
     }
 
+    /// The steps still to do, the scaffold's among them: it goes up once only the roof rows out
+    /// of reach from the floor are left, and comes down once they're in. Which of the two it is
+    /// follows from what stands there, so a restart carries on where the last run stopped.
+    fn pending(&self, view: &WorldView) -> Vec<Step> {
+        let mut pending: Vec<Step> = self.steps.iter().filter(|s| !s.is_done(view)).copied().collect();
+        if self.scaffold.is_empty() {
+            return pending;
+        }
+        let kind = match lowest_layer(&pending) {
+            None => StepKind::Clear,
+            Some(y) if y >= self.origin.1 + schematic::SCAFFOLD_FROM => StepKind::Place(Material::Planks, None),
+            Some(_) => return pending,
+        };
+        pending.extend(self.scaffold.iter().map(|&pos| Step { pos, kind }).filter(|s| !s.is_done(view)));
+        pending
+    }
+
     /// The steps that may be worked on now: house layers go up in order, and the door last.
-    fn eligible<'a>(&'a self, view: &'a WorldView) -> impl Iterator<Item = &'a Step> + 'a {
-        let pending: Vec<&Step> = self.steps.iter().filter(|s| !s.is_done(view)).collect();
-        let lowest = pending
-            .iter()
-            .filter(|s| !matches!(s.kind, StepKind::Place(Material::WoodenDoor, _)))
-            .filter(|s| s.material().is_some())
-            .map(|s| s.pos.1)
-            .min();
-        let only_door_left = lowest.is_none();
+    fn eligible(&self, view: &WorldView) -> impl Iterator<Item = Step> + use<> {
+        let pending = self.pending(view);
+        let lowest = lowest_layer(&pending);
         pending.into_iter().filter(move |s| match s.kind {
             StepKind::Clear => true,
-            StepKind::Place(Material::WoodenDoor, _) => only_door_left,
+            StepKind::Place(Material::WoodenDoor, _) => lowest.is_none(),
             StepKind::Place(..) => Some(s.pos.1) == lowest,
         })
     }
+}
+
+/// The height of the lowest blocks still to place, the door aside.
+fn lowest_layer(pending: &[Step]) -> Option<i32> {
+    pending
+        .iter()
+        .filter(|s| s.material().is_some_and(|m| m != Material::WoodenDoor))
+        .map(|s| s.pos.1)
+        .min()
 }
 
 /// The town square, where the stockpile chests and the crafting table stand.
@@ -937,6 +959,7 @@ impl Colony {
                 style: planned.style,
                 origin: planned.floor,
                 steps: Vec::new(),
+                scaffold: Vec::new(),
                 claims: Claims::default(),
                 finished: true,
                 resume: Some(planned.front),
@@ -960,6 +983,7 @@ impl Colony {
                 style: planned.style,
                 origin: floor,
                 steps: Vec::new(),
+                scaffold: Vec::new(),
                 claims: Claims::default(),
                 finished: false,
                 resume: Some(planned.front),
@@ -1435,7 +1459,7 @@ impl Colony {
             return Vec::new();
         };
         let mut needed: Vec<(Material, u32)> = Vec::new();
-        for material in plot.steps.iter().filter(|s| !s.is_done(&view)).filter_map(Step::material) {
+        for material in plot.pending(&view).iter().filter_map(Step::material) {
             match needed.iter_mut().find(|(m, _)| *m == material) {
                 Some((_, n)) => *n += 1,
                 None => needed.push((material, 1)),
@@ -1476,7 +1500,7 @@ impl Colony {
                 .eligible(&view)
                 .filter(|step| !plot.claims.taken(step.pos, bot))
                 .filter(|step| {
-                    let key = JobKind::Build(BuildJob { plot: plot.number, step: **step }).key();
+                    let key = JobKind::Build(BuildJob { plot: plot.number, step: *step }).key();
                     !state.board.resting(key) && !state.board.given_up(key)
                 })
                 .filter(|step| match step.kind {
@@ -1492,7 +1516,6 @@ impl Colony {
                             && step_support(&view, step.pos, material, facing).is_some()
                     }
                 })
-                .copied()
                 .collect();
             if let Some(step) = ready
                 .into_iter()
@@ -1555,9 +1578,9 @@ impl Colony {
             .iter()
             .find(|p| p.number == plot)
             .map(|p| {
-                p.steps
+                p.pending(&view)
                     .iter()
-                    .filter(|s| s.material().is_some() && !s.is_done(&view))
+                    .filter(|s| s.material().is_some())
                     .map(|s| s.pos)
                     .collect()
             })
@@ -1943,8 +1966,9 @@ impl Colony {
                 p.steps
                     .iter()
                     .filter(|s| s.material().is_some())
-                    .filter(|s| p.claims.owner(s.pos).is_some_and(|owner| owner != bot))
                     .map(|s| s.pos)
+                    .chain(p.scaffold.iter().copied())
+                    .filter(|&pos| p.claims.owner(pos).is_some_and(|owner| owner != bot))
             })
             .collect()
     }
@@ -2074,19 +2098,20 @@ impl Colony {
                 let far = (x + plot.style.size() - 1, z + plot.style.size() - 1);
                 if view.is_chunk_loaded(x, z) && view.is_chunk_loaded(far.0, far.1) {
                     plot.steps = resumed_steps(&view, plot.kind, plot.style, plot.origin, front);
+                    plot.scaffold = schematic::scaffold(plot.style, plot.kind, plot.origin, front);
                     plot.resume = None;
                     let done = plot.steps.iter().filter(|s| s.is_done(&view)).count();
                     log::info!("{:?} #{} picked up: {done} of {} steps already done", plot.kind, plot.number, plot.steps.len());
                     // Finished since it was last seen (by hand, say): nothing to do, nothing to announce.
                     // A building that was finished stays finished, whatever's been knocked off it.
-                    plot.finished = plot.finished || done == plot.steps.len();
+                    plot.finished = plot.finished || plot.pending(&view).is_empty();
                 }
             }
 
             let mut finished = Vec::new();
             for plot in &mut state.plots {
                 plot.claims.expire();
-                if !plot.finished && plot.resume.is_none() && plot.steps.iter().all(|s| s.is_done(&view)) {
+                if !plot.finished && plot.resume.is_none() && plot.pending(&view).is_empty() {
                     plot.finished = true;
                     // What actually stands there, to see it was built from the plan.
                     let mut built: HashMap<&'static str, u32> = HashMap::new();
@@ -2241,7 +2266,7 @@ fn demand_of(state: &ColonyState, view: &WorldView) -> Demand {
     let mut needed: Vec<(Material, Option<Wood>, u32)> = Vec::new();
     for plot in state.plots.iter().filter(|p| !p.finished) {
         let wood = state.wood_of(plot.number);
-        for step in plot.steps.iter().filter(|s| !s.is_done(view)) {
+        for step in plot.pending(view) {
             if let Some(material) = step.material() {
                 let wood = wood.filter(|_| material.is_wood());
                 match needed.iter_mut().find(|(m, w, _)| *m == material && *w == wood) {
@@ -2380,7 +2405,7 @@ fn wood_wanted(state: &ColonyState, view: &WorldView, material: Material) -> Opt
         .plots
         .iter()
         .filter(|p| !p.finished && p.resume.is_none())
-        .filter(|p| p.steps.iter().any(|s| s.material().is_some_and(wanted) && !s.is_done(view)))
+        .filter(|p| p.pending(view).iter().any(|s| s.material().is_some_and(wanted)))
         .find_map(|p| state.wood_of(p.number))
 }
 
@@ -2414,9 +2439,8 @@ fn woods_short(state: &ColonyState, view: &WorldView) -> Vec<Wood> {
     for plot in state.plots.iter().filter(|p| !p.finished && p.resume.is_none()) {
         let Some(wood) = state.wood_of(plot.number) else { continue };
         let need: u32 = plot
-            .steps
+            .pending(view)
             .iter()
-            .filter(|s| !s.is_done(view))
             .filter_map(Step::material)
             .map(|m| match m {
                 Material::Log => 4,
@@ -2674,7 +2698,7 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
                     })
                 }
             };
-            let job = BuildJob { plot: plot.number, step: *step };
+            let job = BuildJob { plot: plot.number, step };
             posts.push((JobKind::Build(job), step.pos, 2, blocked, plot.claims.owner(step.pos)));
         }
     }
@@ -3119,6 +3143,7 @@ fn lay_out_building(state: &mut ColonyState, world: &World, center: Pos) {
                     style: Style::Grid,
                     origin: floor,
                     steps,
+                    scaffold: schematic::scaffold(Style::Grid, kind, floor, front),
                     claims: Claims::default(),
                     finished: false,
                     resume: None,
@@ -4023,6 +4048,7 @@ fn square_fields(square: &Square) -> serde_json::Value {
 /// building is already under way; the foundation reaches down to whatever ground is there.
 fn resumed_steps(view: &WorldView, kind: Building, style: Style, floor: Pos, front: Facing) -> Vec<Step> {
     let (blocks, open) = schematic::plan_styled(style, kind, floor, front);
+    let scaffold = schematic::scaffold(style, kind, floor, front);
     let mut steps = Vec::new();
     for dx in 0..style.size() {
         for dz in 0..style.size() {
@@ -4037,7 +4063,9 @@ fn resumed_steps(view: &WorldView, kind: Building, style: Style, floor: Pos, fro
         }
     }
     for pos in open {
-        if !is_open(view.block(pos.0, pos.1, pos.2)) {
+        let state = view.block(pos.0, pos.1, pos.2);
+        // The scaffold isn't in the way: it comes down by itself once the roof is on.
+        if !is_open(state) && !(scaffold.contains(&pos) && world::has_collision(state)) {
             steps.push(Step { pos, kind: StepKind::Clear });
         }
     }
@@ -4194,6 +4222,7 @@ mod tests {
             style: Style::Grid,
             origin: floor,
             steps: Vec::new(),
+            scaffold: Vec::new(),
             claims: Claims::default(),
             finished: false,
             resume: Some(Facing::North),
@@ -4353,6 +4382,7 @@ mod tests {
                 style: Style::Grid,
                 origin: (-15, 64, -15),
                 steps: Vec::new(),
+                scaffold: Vec::new(),
                 claims: Claims::default(),
                 finished: true,
                 resume: Some(Facing::South),
@@ -4903,6 +4933,124 @@ mod tests {
         assert!(count(&workshop, Material::Planks) < count(&house, Material::Planks));
     }
 
+    /// Builds a whole building the way bots do: claims each step, walks from where the last one
+    /// was done to where it's in reach, and does it. Returns the steps nobody could get to.
+    fn build_all(world: &World, colony: &Colony) -> Vec<Step> {
+        use crate::agent::{Goal, reached_at};
+        let block = |material| {
+            let block = match material {
+                Material::WoodenStairs => &Block::OAK_STAIRS,
+                Material::WoodenDoor => &Block::OAK_DOOR,
+                Material::Chest => &Block::CHEST,
+                Material::CraftingTable => &Block::CRAFTING_TABLE,
+                Material::Cobblestone => &Block::COBBLESTONE,
+                Material::Log => &Block::OAK_LOG,
+                _ => &Block::OAK_PLANKS,
+            };
+            block.default_state.id.as_u16()
+        };
+        let mut at: Pos = (0, 64, 0);
+        let mut failed = Vec::new();
+        for _ in 0..2000 {
+            let pos = (f64::from(at.0) + 0.5, f64::from(at.1), f64::from(at.2) + 0.5);
+            let Some(job) = colony.claim_build(world, 1, pos, |_, _| true) else {
+                break;
+            };
+            let target = job.step.pos;
+            let avoid = colony.pending_blocks(world, job.plot);
+            let goal = |view: &WorldView, p: Pos| reached_at(view, Goal::Reach(target), p, &avoid);
+            let there = {
+                let view = world.view();
+                if goal(&view, at) {
+                    Some(at)
+                } else {
+                    crate::pathfind::find_path(&view, at, target, 4000, |p| goal(&view, p))
+                        .filter(|path| path.complete)
+                        .and_then(|path| path.nodes.last().copied())
+                }
+            };
+            let Some(there) = there else {
+                failed.push(job.step);
+                colony.fail_build(job);
+                continue;
+            };
+            at = there;
+            let state = match job.step.kind {
+                StepKind::Clear => AIR,
+                StepKind::Place(material, _) => block(material),
+            };
+            world.set_block(target.0, target.1, target.2, state);
+            colony.release_build(job);
+            // Whatever we stood on may be gone.
+            while !world::has_collision(world.block(at.0, at.1 - 1, at.2)) {
+                at.1 -= 1;
+            }
+        }
+        failed
+    }
+
+    #[test]
+    fn bots_can_reach_every_block_of_every_building() {
+        for style in [Style::Grid, Style::Cottage] {
+            for kind in [Building::House, Building::Workshop, Building::Storage] {
+                for front in [Facing::North, Facing::East, Facing::South, Facing::West] {
+                    let world = flat_test_world();
+                    let colony = Colony::default();
+                    colony.found((0, 64, 0));
+                    colony.state.lock().unwrap().plots.push(Plot {
+                        number: 1,
+                        kind,
+                        style,
+                        origin: (3, 64, 3),
+                        steps: resumed_steps(&world.view(), kind, style, (3, 64, 3), front),
+                        scaffold: schematic::scaffold(style, kind, (3, 64, 3), front),
+                        claims: Claims::default(),
+                        finished: false,
+                        resume: None,
+                    });
+                    let failed = build_all(&world, &colony);
+                    let state = colony.state.lock().unwrap();
+                    let view = world.view();
+                    let steps = &state.plots[0].steps;
+                    let done = steps.iter().filter(|s| s.is_done(&view)).count();
+                    assert!(failed.is_empty(), "{style:?} {kind:?} facing {front:?}: {done} of {}, stuck on {failed:?}", steps.len());
+                    assert_eq!(done, steps.len(), "{style:?} {kind:?} facing {front:?}");
+                    assert!(state.plots[0].pending(&view).is_empty(), "the scaffold is down again");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_scaffold_while_the_roof_needs_it() {
+        let world = flat_test_world();
+        let (floor, front) = ((3, 64, 3), Facing::North);
+        let planks = Block::OAK_PLANKS.default_state.id.as_u16();
+        let scaffold = schematic::scaffold(Style::Grid, Building::House, floor, front);
+        let (blocks, _) = schematic::plan(Building::House, floor, front);
+        for p in blocks.iter().map(|b| b.pos).filter(|p| p.1 < floor.1 + schematic::SCAFFOLD_FROM).chain(scaffold.iter().copied()) {
+            world.set_block(p.0, p.1, p.2, planks);
+        }
+        let plot = Plot {
+            number: 1,
+            kind: Building::House,
+            style: Style::Grid,
+            origin: floor,
+            steps: resumed_steps(&world.view(), Building::House, Style::Grid, floor, front),
+            scaffold: scaffold.clone(),
+            claims: Claims::default(),
+            finished: false,
+            resume: None,
+        };
+        assert!(plot.pending(&world.view()).iter().all(|s| s.material().is_some() && !scaffold.contains(&s.pos)));
+        for b in &blocks {
+            world.set_block(b.pos.0, b.pos.1, b.pos.2, planks);
+        }
+        let left = plot.pending(&world.view());
+        assert_eq!(left.len(), scaffold.len());
+        assert!(left.iter().all(|s| s.kind == StepKind::Clear && scaffold.contains(&s.pos)));
+    }
+
     #[test]
     fn builds_a_workshop_after_the_first_house() {
         let world = flat_test_world();
@@ -4941,6 +5089,7 @@ mod tests {
                 style: Style::Grid,
                 origin,
                 steps,
+                scaffold: Vec::new(),
                 claims: Claims::default(),
                 finished: false,
                 resume: None,
