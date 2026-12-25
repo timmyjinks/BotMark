@@ -365,6 +365,25 @@ fn cottage_plan(kind: Building, origin: Pos, front: Facing) -> (Vec<Block>, Vec<
     (blocks, open)
 }
 
+/// The lowest height over the floor of the blocks that take a scaffold to reach: the roof rows
+/// too far over the head of a bot on the floor.
+pub const SCAFFOLD_FROM: i32 = 6;
+
+/// Where the scaffold for a building's roof stands: a gangway two blocks up under the ridge,
+/// with a step up to it behind the front wall. It's put up for the high rows of the roof and
+/// taken down after, so it isn't part of the plan. It keeps clear of what stands inside.
+pub fn scaffold(style: Style, kind: Building, origin: Pos, front: Facing) -> Vec<Pos> {
+    // Cottages are low enough to do without.
+    if kind == Building::FarmFence || style == Style::Cottage {
+        return Vec::new();
+    }
+    let mid = HOUSE_SIZE / 2;
+    let frame = Frame::new(origin, front, HOUSE_SIZE);
+    let mut cells = vec![frame.place(2, 0, mid - 1), frame.place(2, 0, mid)];
+    cells.extend((2..HOUSE_SIZE - 2).map(|lx| frame.place(lx, 1, mid)));
+    cells
+}
+
 /// The columns of a fence ring one block outside the rectangle `min..=max`, less the middle of
 /// the side `gap` faces, which is left open as a gate.
 pub fn fence_ring(min: (i32, i32), max: (i32, i32), gap: Facing) -> Vec<(i32, i32)> {

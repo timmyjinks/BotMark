@@ -2832,7 +2832,7 @@ fn overlaps_bot(pos: (f64, f64, f64), block: Pos) -> bool {
 }
 
 /// Whether standing at node `pos` satisfies `goal`.
-fn reached_at(view: &world::WorldView, goal: Goal, pos: Pos, avoid: &[Pos]) -> bool {
+pub(crate) fn reached_at(view: &world::WorldView, goal: Goal, pos: Pos, avoid: &[Pos]) -> bool {
     // Work is done standing on dry ground: a swimming bot is never on the ground, so a spot in
     // water would never count as arrived, and the bot would bob there until it gave up.
     let dry = || !pathfind::is_water(view.block(pos.0, pos.1, pos.2));
