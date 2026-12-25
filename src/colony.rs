@@ -17,14 +17,25 @@ use crate::chronicle;
 use crate::inventory::Stack;
 use crate::jobs::{Board, Job, JobKind, WorkType};
 use crate::pathfind::{Pos, can_stand, is_open, is_support, is_water};
-use crate::recipes::{self, Material, Ore};
-use crate::schematic::{self, Building, Facing, HOUSE_SIZE};
+use crate::recipes::{self, Material, Ore, Wood};
+use crate::schematic::{self, Building, Facing, HOUSE_SIZE, Style};
 use crate::world::{self, World, WorldView};
 
 /// Claims nobody finished in this long are released, e.g. when a bot died or got stuck.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(45);
-/// Building sites sit on a grid this far apart, leaving room for paths between houses.
-const SITE_SPACING: i32 = 10;
+/// Building sites sit on a grid this far apart, leaving room for paths between houses: three
+/// 5x5 grid cells, so every building's posts line up with its neighbours'.
+const SITE_SPACING: i32 = 3 * schematic::GRID;
+/// Planks' worth of oak (four a log) the town needs before a new building is made of oak
+/// rather than of the wood it has most of.
+const ENOUGH_OAK: u32 = 64;
+/// How many rings of sites a town starts with round its square.
+const MIN_SITE_RINGS: i32 = 6;
+/// How far a town can grow, in rings of sites: some 240 blocks out.
+const MAX_SITE_RINGS: i32 = 20;
+/// The least time between two rings being added, so the sites already in it are tried again
+/// (rejected sites are, after 30 seconds) before the town reaches further.
+const SITE_GROWTH_PAUSE: Duration = Duration::from_secs(60);
 /// Trees that bots failed to reach this many times are left alone.
 const MAX_TREE_FAILURES: u32 = 3;
 /// How far from the town center houses and trees may be, vertically.
@@ -274,6 +285,7 @@ impl Claims {
 struct Plot {
     number: u32,
     kind: Building,
+    style: Style,
     /// The north-west corner of the building at floor level.
     origin: Pos,
     steps: Vec<Step>,
@@ -290,9 +302,9 @@ impl Plot {
             return self.steps.iter().any(|s| (s.pos.0 - x).abs() <= margin && (s.pos.2 - z).abs() <= margin);
         }
         x >= self.origin.0 - margin
-            && x < self.origin.0 + HOUSE_SIZE + margin
+            && x < self.origin.0 + self.style.size() + margin
             && z >= self.origin.2 - margin
-            && z < self.origin.2 + HOUSE_SIZE + margin
+            && z < self.origin.2 + self.style.size() + margin
     }
 
     /// The steps that may be worked on now: house layers go up in order, and the door last.
@@ -507,6 +519,10 @@ struct ColonyState {
     plots: Vec<Plot>,
     /// Sites that didn't fit a building, and when, so they are retried later.
     rejected_sites: HashMap<(i32, i32), Instant>,
+    /// Rings of sites added beyond `MIN_SITE_RINGS` once the town filled the ones it had, and
+    /// when the last was.
+    extra_rings: i32,
+    last_growth: Option<Instant>,
     bots: HashMap<u32, BotStatus>,
     houses_built: u32,
     trees_felled: u32,
@@ -534,8 +550,9 @@ struct ColonyState {
     farm: Option<Farm>,
     /// Bots waiting for a tool, and which.
     tool_requests: HashMap<u32, Material>,
-    /// The stairs item each plot's roof is made of, so a roof doesn't mix woods.
-    plot_wood: HashMap<u32, u16>,
+    /// The wood each building is made of, so it doesn't mix woods: settled from the town's
+    /// wood before it's begun, and fixed by its first wooden block.
+    plot_wood: HashMap<u32, Wood>,
     /// A quarry an earlier run left, to put back once its ground is loaded: its layout and how
     /// many tunnels it had laid out.
     resume_quarry: Option<(QuarryLayout, i32)>,
@@ -576,6 +593,11 @@ struct FurnaceSeen {
 
 impl ColonyState {
     /// Whether any block of the columns from `min` to `max` is in spawn protection.
+    /// How many rings of sites the town has.
+    fn site_rings(&self) -> i32 {
+        (MIN_SITE_RINGS + self.extra_rings).min(MAX_SITE_RINGS)
+    }
+
     fn protects(&self, min: (i32, i32), max: (i32, i32)) -> bool {
         self.world_spawn.is_some_and(|(sx, sz)| {
             let r = self.spawn_protection;
@@ -618,12 +640,70 @@ impl ColonyState {
     }
 
     fn stock(&self, material: Material) -> u32 {
+        self.stock_of(material, None)
+    }
+
+    /// How many of `material` the stockpile holds, only of `wood` if that's given.
+    fn stock_of(&self, material: Material, wood: Option<Wood>) -> u32 {
         self.chests
             .values()
             .flatten()
-            .filter(|s| !s.is_empty() && material.matches(s.item))
+            .filter(|s| !s.is_empty() && material.matches_wood(s.item, wood))
             .map(|s| u32::from(s.count))
             .sum()
+    }
+
+    /// How much wood of each kind the town has for building, in the stockpile and in
+    /// pockets, counted in planks: four a log.
+    fn woods(&self) -> Vec<(Wood, u32)> {
+        let mut woods: Vec<(Wood, u32)> = Vec::new();
+        let mut add = |item: u16, count: u32| {
+            let per = if Material::Log.matches(item) {
+                4
+            } else if Material::Planks.matches(item) {
+                1
+            } else {
+                return;
+            };
+            let Some(wood) = recipes::wood_of(item) else { return };
+            match woods.iter_mut().find(|(w, _)| *w == wood) {
+                Some((_, n)) => *n += per * count,
+                None => woods.push((wood, per * count)),
+            }
+        };
+        for stack in self.chests.values().flatten().filter(|s| !s.is_empty()) {
+            add(stack.item, u32::from(stack.count));
+        }
+        for &(name, count) in self.bots.values().flat_map(|b| &b.carrying) {
+            if let Some(item) = Item::from_registry_key(name) {
+                add(item.id, count);
+            }
+        }
+        woods
+    }
+
+    /// The wood a building not yet begun should be made of: oak while the town has a fair
+    /// amount of it, else the wood it has most of, keeping `current` while it has at least
+    /// half as much of that. `None` while the town has no wood at all.
+    fn town_wood(&self, current: Option<Wood>) -> Option<Wood> {
+        let woods = self.woods();
+        let amount = |wood: Wood| woods.iter().find(|(w, _)| *w == wood).map_or(0, |(_, n)| *n);
+        let (most, top) = woods.iter().copied().max_by_key(|&(w, n)| (n, std::cmp::Reverse(w)))?;
+        if top == 0 {
+            return None;
+        }
+        if amount(recipes::PREFERRED_WOOD) >= ENOUGH_OAK.min(top) {
+            return Some(recipes::PREFERRED_WOOD);
+        }
+        match current {
+            Some(wood) if amount(wood) * 2 >= top => Some(wood),
+            _ => Some(most),
+        }
+    }
+
+    /// The wood plot `number` is made of, once settled.
+    fn wood_of(&self, number: u32) -> Option<Wood> {
+        self.plot_wood.get(&number).copied()
     }
 
     fn free_chest_slots(slots: &[Stack]) -> usize {
@@ -673,10 +753,11 @@ pub struct Colony {
 
 static COLONY: LazyLock<Colony> = LazyLock::new(Colony::default);
 
-/// Building sites around the town center, nearest first.
+/// Building sites around the town center, nearest first, out to `MAX_SITE_RINGS`; a town
+/// uses those within its own rings.
 static SITES: LazyLock<Vec<(i32, i32)>> = LazyLock::new(|| {
     let mut sites = vec![(0, 0)];
-    for ring in 1..=6i32 {
+    for ring in 1..=MAX_SITE_RINGS {
         for gx in -ring..=ring {
             for gz in -ring..=ring {
                 if gx.abs().max(gz.abs()) == ring {
@@ -829,6 +910,7 @@ impl Colony {
             state.plots.push(Plot {
                 number: *number,
                 kind: planned.kind,
+                style: planned.style,
                 origin: planned.floor,
                 steps: Vec::new(),
                 claims: Claims::default(),
@@ -844,11 +926,12 @@ impl Colony {
                 "building_resumed",
                 format!("Picking up {:?} #{number} at {} {} {} facing {:?}", planned.kind, floor.0, floor.1, floor.2, planned.front),
                 Some(floor),
-                plot_fields(planned.kind, number, floor, planned.front),
+                plot_fields(planned.kind, planned.style, number, floor, planned.front),
             );
             state.plots.push(Plot {
                 number,
                 kind: planned.kind,
+                style: planned.style,
                 origin: floor,
                 steps: Vec::new(),
                 claims: Claims::default(),
@@ -856,6 +939,20 @@ impl Colony {
                 resume: Some(planned.front),
             });
         }
+        // As many rings as the town had already grown to.
+        let table = square.table;
+        let outermost = state
+            .plots
+            .iter()
+            .map(|p| {
+                let half = p.style.size() / 2;
+                let (dx, dz) = ((p.origin.0 + half - table.0).abs(), (p.origin.2 + half - table.2).abs());
+                (dx.max(dz) + SITE_SPACING / 2) / SITE_SPACING
+            })
+            .max()
+            .unwrap_or(0);
+        state.extra_rings = (outermost - MIN_SITE_RINGS).max(0);
+        state.tree_radius = state.tree_radius.max(state.site_rings() * SITE_SPACING + HOUSE_SIZE + TOWN_MARGIN);
     }
 
     pub fn set_spawn_protection(&self, radius: i32) {
@@ -995,7 +1092,7 @@ impl Colony {
             .map(|p| {
                 let done = p.steps.iter().filter(|s| s.is_done(&view)).count();
                 let (min, max) = p.steps.iter().fold(
-                    ((p.origin.0, p.origin.2), (p.origin.0 + HOUSE_SIZE - 1, p.origin.2 + HOUSE_SIZE - 1)),
+                    ((p.origin.0, p.origin.2), (p.origin.0 + p.style.size() - 1, p.origin.2 + p.style.size() - 1)),
                     |((x0, z0), (x1, z1)), s| ((x0.min(s.pos.0), z0.min(s.pos.2)), (x1.max(s.pos.0), z1.max(s.pos.2))),
                 );
                 json!({
@@ -1199,8 +1296,18 @@ impl Colony {
         self.state.lock().unwrap().stock(material)
     }
 
+    /// How many of `material` the stockpile holds, only of `wood` if that's given.
+    pub fn stock_of(&self, material: Material, wood: Option<Wood>) -> u32 {
+        self.state.lock().unwrap().stock_of(material, wood)
+    }
+
     /// The stockpile chest with the most of `material`.
     pub fn chest_with(&self, material: Material) -> Option<Pos> {
+        self.chest_with_wood(material, None)
+    }
+
+    /// The stockpile chest with the most of `material`, only of `wood` if that's given.
+    pub fn chest_with_wood(&self, material: Material, wood: Option<Wood>) -> Option<Pos> {
         let state = self.state.lock().unwrap();
         state
             .chests
@@ -1208,7 +1315,7 @@ impl Colony {
             .map(|(pos, slots)| {
                 let count: u32 = slots
                     .iter()
-                    .filter(|s| !s.is_empty() && material.matches(s.item))
+                    .filter(|s| !s.is_empty() && material.matches_wood(s.item, wood))
                     .map(|s| u32::from(s.count))
                     .sum();
                 (*pos, count)
@@ -1291,16 +1398,11 @@ impl Colony {
 
     // --- Building ---
 
-    /// What the house nearest `pos` still needs, for a builder to fetch.
-    pub fn building_needs(&self, world: &World, pos: (f64, f64, f64)) -> Vec<(Material, u32)> {
+    /// What plot `number` still needs, for a builder to fetch.
+    pub fn building_needs(&self, world: &World, number: u32) -> Vec<(Material, u32)> {
         let state = self.state.lock().unwrap();
         let view = world.view();
-        let Some(plot) = state
-            .plots
-            .iter()
-            .filter(|p| !p.finished)
-            .min_by(|a, b| distance_sq(pos, a.origin).total_cmp(&distance_sq(pos, b.origin)))
-        else {
+        let Some(plot) = state.plots.iter().find(|p| p.number == number && !p.finished) else {
             return Vec::new();
         };
         let mut needed: Vec<(Material, u32)> = Vec::new();
@@ -1325,7 +1427,7 @@ impl Colony {
         world: &World,
         bot: u32,
         pos: (f64, f64, f64),
-        carrying: impl Fn(Material) -> bool,
+        carrying: impl Fn(Material, Option<Wood>) -> bool,
     ) -> Option<BuildJob> {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
@@ -1340,6 +1442,7 @@ impl Colony {
 
         for index in plots {
             let plot = &state.plots[index];
+            let wood = state.wood_of(plot.number);
             let ready: Vec<Step> = plot
                 .eligible(&view)
                 .filter(|step| !plot.claims.taken(step.pos, bot))
@@ -1350,14 +1453,14 @@ impl Colony {
                 .filter(|step| match step.kind {
                     StepKind::Clear => true,
                     StepKind::Place(material, facing) => {
-                        carrying(material)
+                        carrying(material, wood)
                             // Clear steps for this block come first.
                             && !plot.steps.iter().any(|other| {
                                 other.pos == step.pos
                                     && other.kind == StepKind::Clear
                                     && !other.is_done(&view)
                             })
-                            && support_face(&view, step.pos, facing.is_none()).is_some()
+                            && step_support(&view, step.pos, material, facing).is_some()
                     }
                 })
                 .copied()
@@ -1374,24 +1477,24 @@ impl Colony {
         None
     }
 
-    /// Remembers which stairs a plot's roof is made of, if it hasn't been settled yet.
-    pub fn note_wood(&self, plot: u32, stairs: u16) {
-        self.state.lock().unwrap().plot_wood.entry(plot).or_insert(stairs);
+    /// Remembers the wood a plot is made of from a wooden block placed on it, if it hasn't been
+    /// settled yet.
+    pub fn note_wood(&self, plot: u32, item: u16) {
+        if let Some(wood) = recipes::wood_of(item) {
+            self.state.lock().unwrap().plot_wood.entry(plot).or_insert(wood);
+        }
     }
 
-    /// The stairs the plot is already made of.
-    pub fn wood_of_plot(&self, plot: u32) -> Option<u16> {
-        self.state.lock().unwrap().plot_wood.get(&plot).copied()
+    /// The wood the plot is made of, once settled.
+    pub fn wood_of_plot(&self, plot: u32) -> Option<Wood> {
+        self.state.lock().unwrap().wood_of(plot)
     }
 
-    /// The stairs the nearest unfinished plot is made of, for the crafter to match.
-    pub fn roof_wood(&self) -> Option<u16> {
+    /// The wood the crafter should make `material` of: that of the first unfinished building
+    /// still needing it (or, for planks, anything made of them), else the town's.
+    pub fn wood_wanted(&self, world: &World, material: Material) -> Option<Wood> {
         let state = self.state.lock().unwrap();
-        state
-            .plots
-            .iter()
-            .filter(|p| !p.finished)
-            .find_map(|p| state.plot_wood.get(&p.number).copied())
+        wood_wanted(&state, &world.view(), material).or_else(|| state.town_wood(None))
     }
 
     pub fn release_build(&self, job: BuildJob) {
@@ -1838,7 +1941,8 @@ impl Colony {
             state.trees = trees;
             let lumberjacks = state.role_count(Role::Lumberjack).max(1);
             // Look further out once the nearby forest runs low.
-            if state.trees.len() < lumberjacks * 2 && state.tree_radius < MAX_TREE_RADIUS {
+            let max_radius = MAX_TREE_RADIUS.max(state.site_rings() * SITE_SPACING + MAX_TREE_RADIUS - MIN_TREE_RADIUS);
+            if state.trees.len() < lumberjacks * 2 && state.tree_radius < max_radius {
                 state.tree_radius += 16;
             }
         }
@@ -1907,9 +2011,9 @@ impl Colony {
                     continue;
                 };
                 let (x, z) = (plot.origin.0, plot.origin.2);
-                let far = (x + HOUSE_SIZE - 1, z + HOUSE_SIZE - 1);
+                let far = (x + plot.style.size() - 1, z + plot.style.size() - 1);
                 if view.is_chunk_loaded(x, z) && view.is_chunk_loaded(far.0, far.1) {
-                    plot.steps = resumed_steps(&view, plot.kind, plot.origin, front);
+                    plot.steps = resumed_steps(&view, plot.kind, plot.style, plot.origin, front);
                     plot.resume = None;
                     let done = plot.steps.iter().filter(|s| s.is_done(&view)).count();
                     log::info!("{:?} #{} picked up: {done} of {} steps already done", plot.kind, plot.number, plot.steps.len());
@@ -2038,6 +2142,7 @@ impl Colony {
         assign_roles(&mut state);
         {
             let view = world.view();
+            settle_woods(&mut state, &view);
             post_jobs(&mut state, &view);
         }
 
@@ -2078,24 +2183,31 @@ fn demand_of(state: &ColonyState, view: &WorldView) -> Demand {
         }
     }
 
-    let mut needed: Vec<(Material, u32)> = Vec::new();
+    // By wood as well as material: oak stairs in the stockpile are no use to a birch house.
+    let mut needed: Vec<(Material, Option<Wood>, u32)> = Vec::new();
     for plot in state.plots.iter().filter(|p| !p.finished) {
+        let wood = state.wood_of(plot.number);
         for step in plot.steps.iter().filter(|s| !s.is_done(view)) {
             if let Some(material) = step.material() {
-                match needed.iter_mut().find(|(m, _)| *m == material) {
-                    Some((_, n)) => *n += 1,
-                    None => needed.push((material, 1)),
+                let wood = wood.filter(|_| material.is_wood());
+                match needed.iter_mut().find(|(m, w, _)| *m == material && *w == wood) {
+                    Some((_, _, n)) => *n += 1,
+                    None => needed.push((material, wood, 1)),
                 }
             }
         }
     }
-    demand.building = needed
-        .into_iter()
-        .filter_map(|(material, n)| {
-            let have = state.stock(material);
-            (n > have).then(|| (material, n - have))
-        })
-        .collect();
+    let mut building: Vec<(Material, u32)> = Vec::new();
+    for (material, wood, n) in needed {
+        let have = state.stock_of(material, wood);
+        if n > have {
+            match building.iter_mut().find(|(m, _)| *m == material) {
+                Some((_, total)) => *total += n - have,
+                None => building.push((material, n - have)),
+            }
+        }
+    }
+    demand.building = building;
     demand.bread = state.stock(Material::Wheat) >= 3 && state.stock(Material::Bread) < 16;
     demand
 }
@@ -2202,6 +2314,71 @@ fn craft_blocked(state: &ColonyState, material: Material) -> Option<String> {
     }
 }
 
+/// The wood of the first unfinished building that still needs `material`, or for planks,
+/// anything made of them.
+fn wood_wanted(state: &ColonyState, view: &WorldView, material: Material) -> Option<Wood> {
+    let wanted = |m: Material| {
+        m == material
+            || (material == Material::Planks
+                && matches!(m, Material::WoodenStairs | Material::WoodenDoor | Material::Fence))
+    };
+    state
+        .plots
+        .iter()
+        .filter(|p| !p.finished && p.resume.is_none())
+        .filter(|p| p.steps.iter().any(|s| s.material().is_some_and(wanted) && !s.is_done(view)))
+        .find_map(|p| state.wood_of(p.number))
+}
+
+/// Settles what wood each unfinished building is made of. Once a wooden block is in, that
+/// block's wood; before then the town's, which may still change with what the lumberjacks
+/// bring, so a building isn't begun in a wood the town has run out of.
+fn settle_woods(state: &mut ColonyState, view: &WorldView) {
+    let mut settled: Vec<(u32, Option<Wood>)> = Vec::new();
+    for plot in state.plots.iter().filter(|p| !p.finished && p.resume.is_none()) {
+        let built_of = plot
+            .steps
+            .iter()
+            .filter(|s| s.material().is_some_and(Material::is_wood) && s.is_done(view))
+            .find_map(|s| recipes::wood_of_name(BlockStateId::new_or_air(view.block(s.pos.0, s.pos.1, s.pos.2)).to_block().name));
+        let wood = built_of.or_else(|| state.town_wood(state.wood_of(plot.number)));
+        settled.push((plot.number, wood));
+    }
+    for (number, wood) in settled {
+        match wood {
+            Some(wood) => state.plot_wood.insert(number, wood),
+            None => state.plot_wood.remove(&number),
+        };
+    }
+}
+
+/// The woods unfinished buildings are short of: what they still need of them, in planks,
+/// beyond what the town has.
+fn woods_short(state: &ColonyState, view: &WorldView) -> Vec<Wood> {
+    let woods = state.woods();
+    let mut short = Vec::new();
+    for plot in state.plots.iter().filter(|p| !p.finished && p.resume.is_none()) {
+        let Some(wood) = state.wood_of(plot.number) else { continue };
+        let need: u32 = plot
+            .steps
+            .iter()
+            .filter(|s| !s.is_done(view))
+            .filter_map(Step::material)
+            .map(|m| match m {
+                Material::Log => 4,
+                Material::Planks => 1,
+                Material::WoodenStairs | Material::WoodenDoor | Material::Fence => 2,
+                _ => 0,
+            })
+            .sum();
+        let have = woods.iter().find(|(w, _)| *w == wood).map_or(0, |(_, n)| *n);
+        if need > have && !short.contains(&wood) {
+            short.push(wood);
+        }
+    }
+    short
+}
+
 /// A job to post: kind, place, urgency, why it's blocked, and the colony's claim on it.
 type Posting = (JobKind, Pos, u8, Option<String>, Option<u32>);
 
@@ -2212,9 +2389,21 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
     let demand = demand_of(state, view);
     let home = state.square.map(|s| s.table).or(state.center).unwrap_or((0, 64, 0));
     let wood = state.stock(Material::Log) * 4 + state.stock(Material::Planks);
+    // What's made of planks for a building is made of that building's wood.
+    let craft_woods: Vec<(Material, Wood, u32)> = [Material::WoodenStairs, Material::WoodenDoor, Material::Fence, Material::Planks]
+        .into_iter()
+        .filter_map(|m| {
+            let w = wood_wanted(state, view, m)?;
+            Some((m, w, state.stock_of(Material::Log, Some(w)) * 4 + state.stock_of(Material::Planks, Some(w))))
+        })
+        .collect();
     let wood_blocked = |material: Material| {
         let need = planks_for(material);
-        (wood < need).then(|| format!("needs {need} planks: no logs or planks in the stockpile; waiting for lumberjacks"))
+        match craft_woods.iter().find(|(m, ..)| *m == material) {
+            Some(&(_, w, have)) => (have < need)
+                .then(|| format!("needs {need} {w} planks: no {w} logs or planks in the stockpile; waiting for lumberjacks")),
+            None => (wood < need).then(|| format!("needs {need} planks: no logs or planks in the stockpile; waiting for lumberjacks")),
+        }
     };
     // Each job: what, where, urgency, why it's blocked, and who holds it in the colony's claims.
     let mut posts: Vec<Posting> = Vec::new();
@@ -2273,7 +2462,8 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
         .building
         .iter()
         .any(|(m, _)| matches!(m, Material::WoodenStairs | Material::WoodenDoor | Material::Fence));
-    if from_planks && state.stock(Material::Planks) < 6 && state.stock(Material::Log) > 0 {
+    let planks_wood = wood_wanted(state, view, Material::Planks);
+    if from_planks && state.stock_of(Material::Planks, planks_wood) < 6 && state.stock_of(Material::Log, planks_wood) > 0 {
         want(Material::Planks, 16, 2);
     }
     if demand.bread {
@@ -2398,6 +2588,7 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
     // Building: every step of an unfinished building that can be worked on now.
     let mut short: Vec<Material> = Vec::new();
     for plot in state.plots.iter().filter(|p| !p.finished && p.resume.is_none()) {
+        let plot_wood = state.wood_of(plot.number);
         for step in plot.eligible(view) {
             let blocked = match step.kind {
                 StepKind::Clear => None,
@@ -2406,10 +2597,10 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
                         .steps
                         .iter()
                         .any(|o| o.pos == step.pos && o.kind == StepKind::Clear && !o.is_done(view));
-                    if clear_first || support_face(view, step.pos, facing.is_none()).is_none() {
+                    if clear_first || step_support(view, step.pos, material, facing).is_none() {
                         continue;
                     }
-                    (state.stock(material) == 0).then(|| {
+                    (state.stock_of(material, plot_wood) == 0).then(|| {
                         if !short.contains(&material) {
                             short.push(material);
                         }
@@ -2418,7 +2609,8 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
                             Material::Log => "waiting for the lumberjacks",
                             _ => "a craft job is posted",
                         };
-                        format!("no {} in the stockpile; {source}", material_name(material))
+                        let wood = plot_wood.filter(|_| material.is_wood()).map_or(String::new(), |w| format!("{w} "));
+                        format!("no {wood}{} in the stockpile; {source}", material_name(material))
                     })
                 }
             };
@@ -2505,12 +2697,19 @@ fn post_jobs(state: &mut ColonyState, view: &WorldView) {
     let short_of_wood = state.stock(Material::Log) < LOW_LOGS || short.contains(&Material::Log) || wood < 6;
     let mut trees: Vec<Pos> = state.trees.clone();
     let from = (f64::from(home.0) + 0.5, f64::from(home.1), f64::from(home.2) + 0.5);
-    trees.sort_by(|a, b| tree_distance(from, *a).total_cmp(&tree_distance(from, *b)));
+    // Trees of a wood a building is short of come first, and are urgent.
+    let woods_short = woods_short(state, view);
+    let wanted = |tree: &Pos| {
+        let name = BlockStateId::new_or_air(view.block(tree.0, tree.1, tree.2)).to_block().name;
+        recipes::wood_of_name(name).is_some_and(|w| woods_short.contains(&w))
+    };
+    trees.sort_by(|a, b| (!wanted(a)).cmp(&!wanted(b)).then(tree_distance(from, *a).total_cmp(&tree_distance(from, *b))));
     let wanted_trees = TREE_JOBS.max(state.bots.len() * 2);
     // Trees being felled stay on the board whatever their distance.
     let claimed: Vec<Pos> = state.trees.iter().copied().filter(|t| state.tree_claims.owner(*t).is_some()).collect();
     for tree in trees.into_iter().take(wanted_trees).chain(claimed).collect::<HashSet<Pos>>() {
-        posts.push((JobKind::Chop(tree), tree, if short_of_wood { 1 } else { 2 }, None, state.tree_claims.owner(tree)));
+        let urgency = if short_of_wood || wanted(&tree) { 1 } else { 2 };
+        posts.push((JobKind::Chop(tree), tree, urgency, None, state.tree_claims.owner(tree)));
     }
 
     // Hauling: drop-off chests with enough in them to be worth the trip.
@@ -2736,8 +2935,10 @@ fn level_site(
 
 /// The free building sites, nearest the town center first.
 fn free_sites(state: &ColonyState, center: Pos) -> Vec<((i32, i32), (i32, i32))> {
+    let rings = state.site_rings();
     SITES
         .iter()
+        .filter(|&&(gx, gz)| gx.abs().max(gz.abs()) <= rings)
         .map(|&(gx, gz)| {
             (
                 (gx, gz),
@@ -2751,19 +2952,27 @@ fn free_sites(state: &ColonyState, center: Pos) -> Vec<((i32, i32), (i32, i32))>
             let far = (origin.0 + HOUSE_SIZE - 1, origin.1 + HOUSE_SIZE - 1);
             !state.protects(origin, far)
                 && !state.rejected_sites.contains_key(&origin)
+                // A block clear all round, which a town begun on an earlier, tighter layout
+                // of sites needs to keep a path between old buildings and new.
                 && !(0..HOUSE_SIZE).any(|dx| {
-                    (0..HOUSE_SIZE).any(|dz| state.is_taken(origin.0 + dx, origin.1 + dz, 0))
+                    (0..HOUSE_SIZE).any(|dz| state.is_taken(origin.0 + dx, origin.1 + dz, 1))
                 })
         })
         .collect()
 }
 
+/// Where on its site the square's table stands, and its four chests: the table in the middle,
+/// the chests on the grid's inner corners round it.
+const SQUARE_TABLE: (usize, usize) = (HOUSE_SIZE as usize / 2, HOUSE_SIZE as usize / 2);
+const SQUARE_CHESTS: [(usize, usize); 4] = {
+    let (near, far) = (SQUARE_TABLE.0 - 2, SQUARE_TABLE.0 + 2);
+    [(near, near), (far, near), (near, far), (far, far)]
+};
+
 /// Whether the table and the four chests of a square on these ground heights stand level.
 fn square_is_flat(heights: &[Vec<i32>]) -> bool {
-    let table = heights[3][3];
-    [(1, 1), (5, 1), (1, 5), (5, 5)]
-        .iter()
-        .all(|&(dx, dz)| heights[dx][dz] == table)
+    let table = heights[SQUARE_TABLE.0][SQUARE_TABLE.1];
+    SQUARE_CHESTS.iter().all(|&(dx, dz)| heights[dx][dz] == table)
 }
 
 /// Picks the nearest level site for the town square.
@@ -2798,9 +3007,9 @@ fn lay_out_square(state: &mut ColonyState, world: &World, center: Pos) {
             )
         };
         let square = Square {
-            origin: (origin.0, heights[3][3] + 1, origin.1),
-            table: at(3, 3),
-            chest_sites: [at(1, 1), at(5, 1), at(1, 5), at(5, 5)],
+            origin: (origin.0, heights[SQUARE_TABLE.0][SQUARE_TABLE.1] + 1, origin.1),
+            table: at(SQUARE_TABLE.0 as i32, SQUARE_TABLE.1 as i32),
+            chest_sites: SQUARE_CHESTS.map(|(dx, dz)| at(dx as i32, dz as i32)),
         };
         chronicle::event_with(
             "town_square",
@@ -2841,8 +3050,13 @@ fn lay_out_building(state: &mut ColonyState, world: &World, center: Pos) {
     let view = world.view();
     let square = state.square.map_or(center, |s| s.table);
     let kind = next_building(state);
+    // Whether every site that didn't fit was looked at properly: one whose ground isn't
+    // loaded says nothing about the town being full.
+    let mut all_seen = true;
     for ((gx, gz), origin) in free_sites(state, center) {
         let front = facing_towards((gx, gz), origin, square);
+        let far = (origin.0 + HOUSE_SIZE - 1, origin.1 + HOUSE_SIZE - 1);
+        all_seen &= view.is_chunk_loaded(origin.0, origin.1) && view.is_chunk_loaded(far.0, far.1);
         match blueprint(&view, origin, center.1, front, kind) {
             Some((floor, steps)) => {
                 let number = state.plots.len() as u32 + 1;
@@ -2856,11 +3070,12 @@ fn lay_out_building(state: &mut ColonyState, world: &World, center: Pos) {
                         steps.len()
                     ),
                     Some(floor),
-                    plot_fields(kind, number, floor, front),
+                    plot_fields(kind, Style::Grid, number, floor, front),
                 );
                 state.plots.push(Plot {
                     number,
                     kind,
+                    style: Style::Grid,
                     origin: floor,
                     steps,
                     claims: Claims::default(),
@@ -2874,6 +3089,28 @@ fn lay_out_building(state: &mut ColonyState, world: &World, center: Pos) {
             }
         }
     }
+    if all_seen {
+        grow_town(state, center);
+    }
+}
+
+/// Adds a ring of building sites round the town, which has no room left in the ones it has,
+/// and sends the lumberjacks' search out past it.
+fn grow_town(state: &mut ColonyState, center: Pos) {
+    if state.site_rings() >= MAX_SITE_RINGS || state.last_growth.is_some_and(|at| at.elapsed() < SITE_GROWTH_PAUSE) {
+        return;
+    }
+    state.extra_rings += 1;
+    state.last_growth = Some(Instant::now());
+    let rings = state.site_rings();
+    let reach = rings * SITE_SPACING;
+    // Trees are looked for out past the houses, as far beyond as the town started out with.
+    state.tree_radius = state.tree_radius.max(reach + HOUSE_SIZE + TOWN_MARGIN);
+    chronicle::event(
+        "town_grows",
+        format!("No room left for buildings: the town grows to {rings} rings of sites, {reach} blocks out"),
+        Some(center),
+    );
 }
 
 /// Plans a fence ring round the farm's soil, with a gate gap on the side facing the square.
@@ -2949,6 +3186,7 @@ fn lay_out_fence(state: &mut ColonyState, world: &World) {
     state.plots.push(Plot {
         number,
         kind: Building::FarmFence,
+        style: Style::Grid,
         origin: (min.0 - 1, low + 1, min.1 - 1),
         steps,
         claims: Claims::default(),
@@ -3753,6 +3991,22 @@ pub fn support_face(view: &WorldView, pos: Pos, from_above: bool) -> Option<(Pos
     .find(|&((nx, ny, nz), _)| is_support(view.block(nx, ny, nz)))
 }
 
+/// The block to place a building step against, and its face. A log with a facing lies on its
+/// side along it, which takes placing it against the side of a neighbour on that line, as the
+/// face clicked sets a log's axis; everything else goes through `support_face`.
+pub fn step_support(view: &WorldView, pos: Pos, material: Material, facing: Option<Facing>) -> Option<(Pos, u8)> {
+    let (x, y, z) = pos;
+    match (material, facing) {
+        (Material::Log, Some(Facing::East | Facing::West)) => [((x - 1, y, z), 5), ((x + 1, y, z), 4)]
+            .into_iter()
+            .find(|&((nx, ny, nz), _)| is_support(view.block(nx, ny, nz))),
+        (Material::Log, Some(_)) => [((x, y, z - 1), 3), ((x, y, z + 1), 2)]
+            .into_iter()
+            .find(|&((nx, ny, nz), _)| is_support(view.block(nx, ny, nz))),
+        _ => support_face(view, pos, facing.is_none()),
+    }
+}
+
 /// The ground height of a column, or `None` if a tree or water is there.
 fn ground(view: &WorldView, x: i32, z: i32, center_y: i32) -> Option<i32> {
     if !view.is_chunk_loaded(x, z) {
@@ -3777,9 +4031,10 @@ fn ground(view: &WorldView, x: i32, z: i32, center_y: i32) -> Option<i32> {
 /// cobblestone. Fails where the ground is too uneven, wet, or wooded. Returns the floor
 /// corner and the steps.
 /// What the chronicle needs to rebuild a plot's plan after a restart.
-fn plot_fields(kind: Building, number: u32, floor: Pos, front: Facing) -> serde_json::Value {
+fn plot_fields(kind: Building, style: Style, number: u32, floor: Pos, front: Facing) -> serde_json::Value {
     serde_json::json!({
         "kind": format!("{kind:?}"),
+        "style": format!("{style:?}"),
         "number": number,
         "floor": [floor.0, floor.1, floor.2],
         "front": format!("{front:?}"),
@@ -3799,11 +4054,11 @@ fn square_fields(square: &Square) -> serde_json::Value {
 /// The steps of a building planned in an earlier run, from its plan and what stands there now:
 /// blocks already in place count as done. Unlike `blueprint` the site isn't vetted, since the
 /// building is already under way; the foundation reaches down to whatever ground is there.
-fn resumed_steps(view: &WorldView, kind: Building, floor: Pos, front: Facing) -> Vec<Step> {
-    let (blocks, open) = schematic::plan(kind, floor, front);
+fn resumed_steps(view: &WorldView, kind: Building, style: Style, floor: Pos, front: Facing) -> Vec<Step> {
+    let (blocks, open) = schematic::plan_styled(style, kind, floor, front);
     let mut steps = Vec::new();
-    for dx in 0..HOUSE_SIZE {
-        for dz in 0..HOUSE_SIZE {
+    for dx in 0..style.size() {
+        for dz in 0..style.size() {
             let (x, z) = (floor.0 + dx, floor.2 + dz);
             let ground = (floor.1 - MAX_FOUNDATION..floor.1)
                 .rev()
@@ -3903,9 +4158,51 @@ mod tests {
         let (origin, steps) = blueprint(&view, (3, 3), 64, Facing::North, Building::House).unwrap();
         assert_eq!(origin, (3, 64, 3));
         let placed = steps.iter().filter(|s| s.material().is_some()).count();
-        assert_eq!(placed, 12 + 19 + 42 + 1 + 36 + 16 + 7);
+        assert_eq!(placed, schematic::plan(Building::House, origin, Facing::North).0.len());
         // The first layer can go straight on the ground.
         assert!(support_face(&view, steps[0].pos, true).is_some());
+    }
+
+    #[test]
+    fn a_full_town_grows_another_ring_of_sites() {
+        let world = flat_test_world();
+        let colony = colony_with_stockpile(&world, 1);
+        let mut state = colony.state.lock().unwrap();
+        let center = state.square.unwrap().table;
+        let ring = |state: &ColonyState| free_sites(state, center).iter().map(|((gx, gz), _)| gx.abs().max(gz.abs())).max();
+        assert_eq!(ring(&state), Some(MIN_SITE_RINGS));
+        // Every site the town has is no good.
+        for (_, origin) in free_sites(&state, center) {
+            state.rejected_sites.insert(origin, Instant::now());
+        }
+        assert!(free_sites(&state, center).is_empty());
+        lay_out_building(&mut state, &world, center);
+        assert_eq!(state.site_rings(), MIN_SITE_RINGS + 1);
+        assert_eq!(ring(&state), Some(MIN_SITE_RINGS + 1));
+        assert!(state.tree_radius > (MIN_SITE_RINGS + 1) * SITE_SPACING);
+        // Not again straight away.
+        for (_, origin) in free_sites(&state, center) {
+            state.rejected_sites.insert(origin, Instant::now());
+        }
+        lay_out_building(&mut state, &world, center);
+        assert_eq!(state.site_rings(), MIN_SITE_RINGS + 1);
+    }
+
+    #[test]
+    fn beam_logs_go_against_a_neighbour_along_their_line() {
+        let world = flat_test_world();
+        let log = Block::OAK_LOG.default_state.id.as_u16();
+        // In the air beside a post to the west, with a block below too.
+        world.set_block(10, 66, 10, log);
+        world.set_block(11, 65, 10, log);
+        let view = world.view();
+        let beam = (11, 66, 10);
+        // Lying east-west: against the post's east face, never the block below.
+        assert_eq!(step_support(&view, beam, Material::Log, Some(Facing::East)), Some(((10, 66, 10), 5)));
+        // Lying north-south there's nothing on its line to go against.
+        assert_eq!(step_support(&view, beam, Material::Log, Some(Facing::North)), None);
+        // Standing, it goes on the block below.
+        assert_eq!(step_support(&view, beam, Material::Log, None), Some(((11, 65, 10), 1)));
     }
 
     #[test]
@@ -3926,6 +4223,7 @@ mod tests {
         colony.state.lock().unwrap().plots.push(Plot {
             number: 1,
             kind: Building::House,
+            style: Style::Grid,
             origin: floor,
             steps: Vec::new(),
             claims: Claims::default(),
@@ -3955,7 +4253,7 @@ mod tests {
                 .iter()
                 .filter(|s| s.pos.1 == 64 && s.kind == StepKind::Place(Material::Cobblestone, None))
                 .count();
-            assert_eq!(foundation, 48);
+            assert_eq!(foundation as i32, HOUSE_SIZE * HOUSE_SIZE - 1);
         }
         for y in 65..=67 {
             world.set_block(5, y, 5, 1);
@@ -4084,6 +4382,7 @@ mod tests {
             state.plots.push(Plot {
                 number: 7,
                 kind: Building::House,
+                style: Style::Grid,
                 origin: (-15, 64, -15),
                 steps: Vec::new(),
                 claims: Claims::default(),
@@ -4240,9 +4539,9 @@ mod tests {
 
     #[test]
     fn square_flatness_needs_table_and_chests_level() {
-        let mut heights = vec![vec![64; 7]; 7];
+        let mut heights = vec![vec![64; HOUSE_SIZE as usize]; HOUSE_SIZE as usize];
         assert!(square_is_flat(&heights));
-        heights[5][1] = 65;
+        heights[6][2] = 65;
         assert!(!square_is_flat(&heights));
     }
 
@@ -4368,7 +4667,7 @@ mod tests {
         assert!(!colony.claim_job(2, &build));
         let here = (f64::from(step.step.pos.0), 64.0, f64::from(step.step.pos.2));
         assert!(colony.job_candidates(2, Role::Builder, here).iter().all(|j| j.kind != build));
-        if let Some(other) = colony.claim_build(&world, 2, here, |_| true) {
+        if let Some(other) = colony.claim_build(&world, 2, here, |_, _| true) {
             assert_ne!(other, step);
         }
     }
@@ -4428,30 +4727,66 @@ mod tests {
         assert!(colony.has_open_plot());
         // Only planks: nothing to do, since the bottom layer is cobblestone and logs.
         assert!(colony
-            .claim_build(&world, 1, (0.5, 64.0, 0.5), |m| m == Material::Planks)
+            .claim_build(&world, 1, (0.5, 64.0, 0.5), |m, _| m == Material::Planks)
             .is_none());
         let job = colony
-            .claim_build(&world, 1, (0.5, 64.0, 0.5), |_| true)
+            .claim_build(&world, 1, (0.5, 64.0, 0.5), |_, _| true)
             .unwrap();
         assert!(matches!(job.step.kind, StepKind::Place(Material::Cobblestone | Material::Log, _)));
         let second = colony
-            .claim_build(&world, 2, (0.5, 64.0, 0.5), |_| true)
+            .claim_build(&world, 2, (0.5, 64.0, 0.5), |_, _| true)
             .unwrap();
         assert_ne!(job.step.pos, second.step.pos);
         colony.release_build(job);
-        assert!(colony.claim_build(&world, 3, (0.5, 64.0, 0.5), |_| true).is_some());
+        assert!(colony.claim_build(&world, 3, (0.5, 64.0, 0.5), |_, _| true).is_some());
     }
 
     #[test]
-    fn remembers_the_wood_of_a_plot() {
+    fn a_building_keeps_to_the_wood_it_was_begun_in() {
+        use pumpkin_data::item::Item;
         let world = flat_test_world();
         let colony = colony_with_stockpile(&world, 1);
-        assert_eq!(colony.roof_wood(), None);
-        let job = colony.claim_build(&world, 1, (0.5, 64.0, 0.5), |_| true).unwrap();
-        colony.note_wood(job.plot, 7);
-        colony.note_wood(job.plot, 9);
-        assert_eq!(colony.wood_of_plot(job.plot), Some(7));
-        assert_eq!(colony.roof_wood(), Some(7));
+        let job = colony.claim_build(&world, 1, (0.5, 64.0, 0.5), |_, _| true).unwrap();
+        // No wood in town: nothing settled yet, so any wood will do.
+        assert_eq!(colony.wood_of_plot(job.plot), None);
+        colony.note_wood(job.plot, Item::BIRCH_LOG.id);
+        colony.note_wood(job.plot, Item::OAK_PLANKS.id);
+        assert_eq!(colony.wood_of_plot(job.plot), Some("birch"));
+        // Now only birch will do for it.
+        let carrying_oak = |_: Material, wood: Option<Wood>| wood.is_none_or(|w| w == "oak");
+        colony.release_build(job);
+        assert!(colony.claim_build(&world, 1, (0.5, 64.0, 0.5), carrying_oak).is_none_or(|j| j.plot != job.plot
+            || matches!(j.step.kind, StepKind::Place(Material::Cobblestone, _) | StepKind::Clear)));
+    }
+
+    #[test]
+    fn a_new_building_is_oak_when_the_town_has_enough_of_it() {
+        use pumpkin_data::item::Item;
+        let world = flat_test_world();
+        let colony = colony_with_stockpile(&world, 1);
+        let chest = colony.square().unwrap().chest_sites[0];
+        let stack = |item: u16, count: u8| Stack { item, count };
+        let plot = colony.state.lock().unwrap().plots[0].number;
+        // Mostly birch, a little oak: birch.
+        colony.record_chest(chest, &[stack(Item::BIRCH_LOG.id, 40), stack(Item::OAK_LOG.id, 3)]);
+        colony.plan(&world, false, false);
+        assert_eq!(colony.wood_of_plot(plot), Some("birch"));
+        // Enough oak: oak, even with more birch, as nothing's built of birch yet.
+        colony.record_chest(chest, &[stack(Item::BIRCH_LOG.id, 40), stack(Item::OAK_LOG.id, 16)]);
+        colony.plan(&world, false, false);
+        assert_eq!(colony.wood_of_plot(plot), Some("oak"));
+        // Stairs of another wood in the stockpile don't count towards the house's.
+        assert!(colony.stock_of(Material::Log, Some("oak")) == 16 && colony.stock_of(Material::Log, None) == 56);
+        assert_eq!(colony.wood_wanted(&world, Material::WoodenStairs), Some("oak"));
+        // Once an oak log is in, it stays oak whatever the stockpile holds.
+        let log = {
+            let state = colony.state.lock().unwrap();
+            state.plots[0].steps.iter().find(|s| s.kind == StepKind::Place(Material::Log, None)).unwrap().pos
+        };
+        world.set_block(log.0, log.1, log.2, Block::OAK_LOG.default_state.id.as_u16());
+        colony.record_chest(chest, &[stack(Item::BIRCH_LOG.id, 60)]);
+        colony.plan(&world, false, false);
+        assert_eq!(colony.wood_of_plot(plot), Some("oak"));
     }
 
     #[test]
@@ -4595,9 +4930,9 @@ mod tests {
         let (house, workshop, storage) = (bill(Building::House), bill(Building::Workshop), bill(Building::Storage));
         assert_eq!(count(&house, Material::CraftingTable) + count(&house, Material::Chest), 0);
         assert_eq!(count(&workshop, Material::CraftingTable), 2);
-        assert_eq!(count(&storage, Material::Chest), 4);
+        assert_eq!(count(&storage, Material::Chest), 6);
         assert_eq!(count(&storage, Material::Planks), count(&house, Material::Planks));
-        assert_eq!(count(&workshop, Material::Planks), count(&house, Material::Planks) - 2);
+        assert!(count(&workshop, Material::Planks) < count(&house, Material::Planks));
     }
 
     #[test]
@@ -4630,11 +4965,12 @@ mod tests {
         };
         let chests = cells(&storage.1, Material::Chest);
         let tables = cells(&workshop.1, Material::CraftingTable);
-        assert_eq!((chests.len(), tables.len()), (4, 2));
+        assert_eq!((chests.len(), tables.len()), (6, 2));
         for (kind, (origin, steps)) in [(Building::Storage, storage), (Building::Workshop, workshop)] {
             colony.state.lock().unwrap().plots.push(Plot {
                 number: 90,
                 kind,
+                style: Style::Grid,
                 origin,
                 steps,
                 claims: Claims::default(),

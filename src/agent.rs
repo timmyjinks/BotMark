@@ -14,7 +14,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockStateId};
 
-use crate::colony::{BuildJob, Colony, FarmJob, Role, StepKind, is_any_air, is_farmland, is_wheat, needs_clearing, support_face};
+use crate::colony::{BuildJob, Colony, FarmJob, Role, StepKind, is_any_air, is_farmland, is_wheat, needs_clearing, step_support, support_face};
 use crate::inventory::{HOTBAR_START, Inventory, MAIN_START, Stack};
 use crate::jobs::JobKind;
 use crate::pathfind::{self, Pos, can_stand, find_path, is_open, node_of};
@@ -211,6 +211,8 @@ pub struct Errand {
     pub deposit: bool,
     pub keep: Vec<(Material, u32)>,
     pub withdraw: Vec<(Material, u32)>,
+    /// Withdraw only this wood of what comes in woods: the wood of the building it's for.
+    pub wood: Option<crate::recipes::Wood>,
     /// Take everything the chest holds, as far as pockets allow.
     pub take_all: bool,
 }
@@ -1013,9 +1015,15 @@ impl Agent {
         upright: bool,
         actions: &mut Vec<Action>,
     ) -> bool {
-        let Some((against, face)) = support_face(&senses.world.view(), target, !upright) else {
+        let Some(support) = support_face(&senses.world.view(), target, !upright) else {
             return false;
         };
+        self.use_against(senses, support, yaw, actions);
+        true
+    }
+
+    /// Uses the held item on face `face` of block `against`, looking along `yaw` if given.
+    fn use_against(&self, senses: &Senses, (against, face): (Pos, u8), yaw: Option<f32>, actions: &mut Vec<Action>) {
         let cursor = face_point(face);
         let point = (
             f64::from(against.0) + f64::from(cursor.0),
@@ -1034,7 +1042,6 @@ impl Agent {
             yaw,
         });
         actions.push(Action::Swing);
-        true
     }
 
     /// Uses the held item on the top of block `pos`, like a hoe on soil or seeds on farmland.
@@ -1373,8 +1380,8 @@ impl Agent {
         if done {
             colony.release_build(job);
             // Keep building straight away while we have materials.
-            return match colony.claim_build(senses.world, self.id, senses.pos, |m| {
-                senses.inventory.count(|i| m.matches(i)) > 0
+            return match colony.claim_build(senses.world, self.id, senses.pos, |m, wood| {
+                senses.inventory.count(|i| m.matches_wood(i, wood)) > 0
             }) {
                 Some(next) => self.start_build(next),
                 None => self.rest(),
@@ -1448,7 +1455,8 @@ impl Agent {
                 }
             },
             StepKind::Place(material, facing) => {
-                if senses.inventory.count(|i| material.matches(i)) == 0 {
+                let wood = colony.wood_of_plot(job.plot);
+                if senses.inventory.count(|i| material.matches_wood(i, wood)) == 0 {
                     colony.release_build(job);
                     return self.rest();
                 }
@@ -1472,12 +1480,8 @@ impl Agent {
                         attempts: attempts + 1,
                     };
                 }
-                // Stick to the wood the plot is already made of, else our largest stack.
-                let item = crate::roles::block_item(
-                    senses.inventory,
-                    material,
-                    colony.wood_of_plot(job.plot),
-                );
+                // The wood the plot is made of; if that isn't settled, oak, else our largest stack.
+                let item = crate::roles::block_item(senses.inventory, material, wood);
                 if !self.hold(senses.inventory, |i| i == item, actions) {
                     return Task::Build {
                         job,
@@ -1486,12 +1490,15 @@ impl Agent {
                         attempts,
                     };
                 }
-                let upright = facing.is_some();
-                if !self.use_on(senses, target, facing.map(|f| f.yaw()), upright, actions) {
+                // Logs lie along their facing, which comes from the face they go against, not
+                // from where the bot looks.
+                let yaw = facing.filter(|_| material != Material::Log).map(|f| f.yaw());
+                let Some(support) = step_support(&senses.world.view(), target, material, facing) else {
                     colony.fail_build(job);
                     return self.rest();
-                }
-                if material == Material::WoodenStairs {
+                };
+                self.use_against(senses, support, yaw, actions);
+                if material.is_wood() {
                     colony.note_wood(job.plot, item);
                 }
                 Task::Build {
@@ -1934,12 +1941,12 @@ impl Agent {
                     }
                 }
                 for &(material, wanted) in &errand.withdraw {
-                    let mut have = senses.inventory.count(|i| material.matches(i));
+                    let mut have = senses.inventory.count(|i| material.matches_wood(i, errand.wood));
                     for (slot, stack) in window.slots[..container].iter().enumerate() {
                         if have >= wanted {
                             break;
                         }
-                        if !stack.is_empty() && material.matches(stack.item) {
+                        if !stack.is_empty() && material.matches_wood(stack.item, errand.wood) {
                             click(slot, actions);
                             clicks += 1;
                             have += u32::from(stack.count);

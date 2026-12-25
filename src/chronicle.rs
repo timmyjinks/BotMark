@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::pathfind::Pos;
-use crate::schematic::{Building, Facing};
+use crate::schematic::{Building, Facing, Style};
 
 /// Events kept in memory for the control panel, including ones read back from earlier runs.
 const RECENT: usize = 300;
@@ -47,6 +47,9 @@ pub struct PlannedBuilding {
     /// The north-west corner at floor level.
     pub floor: Pos,
     pub front: Facing,
+    /// How it's laid out. Buildings from before the grid have no style written down and are
+    /// cottages.
+    pub style: Style,
 }
 
 /// A quarry an earlier run was working: its layout and how many tunnels it had laid out.
@@ -189,6 +192,7 @@ fn planned_of(event: &Value) -> Option<PlannedBuilding> {
         kind: Building::from_name(event["kind"].as_str()?)?,
         floor: pos_of(&event["floor"])?,
         front: Facing::from_name(event["front"].as_str()?)?,
+        style: event["style"].as_str().and_then(Style::from_name).unwrap_or(Style::Cottage),
     })
 }
 
@@ -413,9 +417,9 @@ mod tests {
         assert_eq!(town.table, (30, 64, 0));
         assert_eq!(town.chest_sites[3], (32, 64, 2));
         // The unfinished house is the only one carried over, once.
-        assert_eq!(town.unfinished, vec![PlannedBuilding { kind: Building::House, floor: (-3, 64, -13), front: Facing::South }]);
+        assert_eq!(town.unfinished, vec![PlannedBuilding { kind: Building::House, floor: (-3, 64, -13), front: Facing::South, style: Style::Cottage }]);
         // The finished one is kept too, as built, so nothing goes up on top of it.
-        assert_eq!(town.finished, vec![(PlannedBuilding { kind: Building::House, floor: (-3, 64, 7), front: Facing::South }, 0)]);
+        assert_eq!(town.finished, vec![(PlannedBuilding { kind: Building::House, floor: (-3, 64, 7), front: Facing::South, style: Style::Cottage }, 0)]);
         assert_eq!(town.farm, None);
         // A town square without the full layout is worked out from its table.
         let (origin, _, sites) = square_of(&json!({"at": [10, 64, 10]})).unwrap();

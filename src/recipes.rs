@@ -64,7 +64,41 @@ pub enum Material {
     IronHoe,
 }
 
+/// The wood a building is made of, by name: `oak`, `birch`, `crimson`.
+pub type Wood = &'static str;
+
+/// The wood a building uses when it has the choice.
+pub const PREFERRED_WOOD: Wood = "oak";
+
 impl Material {
+    /// Whether this comes in one wood or another, so a building's blocks of it must match.
+    pub fn is_wood(self) -> bool {
+        matches!(self, Self::Log | Self::Planks | Self::WoodenStairs | Self::WoodenDoor | Self::Fence)
+    }
+
+    /// The item of this made of `wood`: `oak_log` for logs of oak. `None` if it isn't made of
+    /// wood, or doesn't come in that wood.
+    pub fn of_wood(self, wood: Wood) -> Option<u16> {
+        let key = |suffix: &str| Item::from_registry_key(&format!("{wood}_{suffix}")).map(|i| i.id);
+        match self {
+            Self::Log => key("log").or_else(|| key("stem")),
+            Self::Planks => key("planks"),
+            Self::WoodenStairs => key("stairs"),
+            Self::WoodenDoor => key("door"),
+            Self::Fence => key("fence"),
+            _ => None,
+        }
+    }
+
+    /// Like `matches`, and when `wood` is given and this comes in woods, exactly the item of
+    /// that wood: plain logs, not stripped ones or bark.
+    pub fn matches_wood(self, item: u16, wood: Option<Wood>) -> bool {
+        match wood.filter(|_| self.is_wood()) {
+            Some(wood) => self.of_wood(wood) == Some(item),
+            None => self.matches(item),
+        }
+    }
+
     pub fn matches(self, item: u16) -> bool {
         match self {
             Self::Log => tag::Item::MINECRAFT_LOGS.1.contains(&item),
@@ -219,9 +253,13 @@ fn shape(rows: &[&str], key: impl Fn(char) -> Ingredient) -> Vec<Vec<Option<Ingr
 }
 
 /// The wood a log, planks, stairs or door is made of, e.g. `oak` or `crimson`.
-fn wood_of(item: u16) -> Option<&'static str> {
-    let name = name(item);
-    ["_planks", "_log", "_wood", "_stem", "_hyphae", "_stairs", "_door"]
+pub fn wood_of(item: u16) -> Option<Wood> {
+    wood_of_name(name(item))
+}
+
+/// The wood an item or block of this name is made of: `oak` for `oak_stairs`.
+pub fn wood_of_name(name: &'static str) -> Option<Wood> {
+    ["_planks", "_log", "_wood", "_stem", "_hyphae", "_stairs", "_door", "_fence"]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
         .map(|wood| wood.strip_prefix("stripped_").unwrap_or(wood))
