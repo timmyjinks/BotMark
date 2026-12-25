@@ -4115,6 +4115,8 @@ fn square_fields(square: &Square) -> serde_json::Value {
 fn resumed_steps(view: &WorldView, kind: Building, style: Style, floor: Pos, front: Facing) -> Vec<Step> {
     let (blocks, open) = schematic::plan_styled(style, kind, floor, front);
     let scaffold = schematic::scaffold(style, kind, floor, front);
+    // The top half of the door, which comes with the bottom one and has to stay open until then.
+    let door_top = blocks.iter().find(|b| b.material == Material::WoodenDoor).map(|b| (b.pos.0, b.pos.1 + 1, b.pos.2));
     let mut steps = Vec::new();
     for dx in 0..style.size() {
         for dz in 0..style.size() {
@@ -4131,7 +4133,9 @@ fn resumed_steps(view: &WorldView, kind: Building, style: Style, floor: Pos, fro
     for pos in open {
         let state = view.block(pos.0, pos.1, pos.2);
         // The scaffold isn't in the way: it comes down by itself once the roof is on.
-        if !is_open(state) && !(scaffold.contains(&pos) && world::has_collision(state)) {
+        let built = scaffold.contains(&pos) && world::has_collision(state)
+            || door_top == Some(pos) && crate::pathfind::is_door(state);
+        if !is_open(state) && !built {
             steps.push(Step { pos, kind: StepKind::Clear });
         }
     }
@@ -5128,6 +5132,30 @@ mod tests {
         let view = world.view();
         assert!(state.plots[0].pending(&view).is_empty());
         assert!(scaffold.iter().all(|p| is_open(view.block(p.0, p.1, p.2))), "the scaffold is down again");
+    }
+
+    #[test]
+    fn a_restart_leaves_the_door_that_is_in() {
+        let world = flat_test_world();
+        let (floor, front) = ((3, 64, 3), Facing::North);
+        let (blocks, _) = schematic::plan(Building::House, floor, front);
+        let planks = Block::OAK_PLANKS.default_state.id.as_u16();
+        for b in &blocks {
+            world.set_block(b.pos.0, b.pos.1, b.pos.2, planks);
+        }
+        // A door takes two blocks, though the plan only places the lower one.
+        let door = blocks.iter().find(|b| b.material == Material::WoodenDoor).unwrap().pos;
+        let oak_door = Block::OAK_DOOR.default_state.id.as_u16();
+        world.set_block(door.0, door.1, door.2, oak_door);
+        world.set_block(door.0, door.1 + 1, door.2, oak_door);
+
+        let steps = resumed_steps(&world.view(), Building::House, Style::Grid, floor, front);
+        let left: Vec<_> = steps.iter().filter(|s| !s.is_done(&world.view())).collect();
+        assert!(left.is_empty(), "{left:?}");
+        // Anything else in the doorway still goes.
+        world.set_block(door.0, door.1 + 1, door.2, planks);
+        let steps = resumed_steps(&world.view(), Building::House, Style::Grid, floor, front);
+        assert!(steps.contains(&Step { pos: (door.0, door.1 + 1, door.2), kind: StepKind::Clear }));
     }
 
     #[test]
